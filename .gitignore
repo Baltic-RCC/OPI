@@ -3,3 +3,6 @@
 containers.txt
 .DS_Store
 __pycache__/
+
+# CA chain added by the CI build, never commit
+certs/
