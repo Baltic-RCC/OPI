@@ -1,0 +1,15 @@
+# Only the Dockerfile's COPY sources (and certs/ from CI) are needed in the build context
+.git
+.gitignore
+.gitlab-ci.yml
+.idea/
+.venv
+**/__pycache__/
+*.pyc
+.DS_Store
+containers.txt
+inputs/
+README.md
+LICENSE
+Dockerfile
+.dockerignore
