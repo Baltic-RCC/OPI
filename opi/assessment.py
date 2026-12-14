@@ -29,6 +29,8 @@ from typing import Optional, List, Any
 
 logger = logging.getLogger(__name__)
 
+REPOSITORY_INPUTS = Path(__file__).resolve().parent.parent / "inputs"
+
 
 class AssessedElement(BaseModel):
     mRID: Optional[str] = Field(default_factory=lambda: f"{uuid.uuid4()}")
@@ -172,11 +174,13 @@ def get_loadflow_settings_keys(lf_parameters_key: str, priority: str, dynamic: b
 
 
 def get_input_data(time_horizon: str, minio_bucket: str, data_import_folder: str,
-                   use_local_inputs: bool = True) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Assessed element and contingency lists of the horizon, from the repository inputs or MinIO."""
+                   use_local_inputs: bool = True, input_dir: str = "") -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Assessed element and contingency lists of the horizon, from input_dir (the repository inputs when empty)
+    or MinIO."""
     logger.info("Retrieving input data")
     if use_local_inputs:
-        inputs_path = Path(__file__).resolve().parent.parent.joinpath(f'inputs/{time_horizon}')
+        inputs_path = Path(input_dir or REPOSITORY_INPUTS).joinpath(time_horizon)
+        logger.info(f"Input lists from {inputs_path}")
         assessed_elements_path = inputs_path.joinpath("assessed_element_list.xlsx")
         contingencies_path = inputs_path.joinpath("contingency_list.xlsx")
         assessed_element_df = pd.read_excel(assessed_elements_path)
@@ -190,10 +194,11 @@ def get_input_data(time_horizon: str, minio_bucket: str, data_import_folder: str
     return assessed_element_df, contingency_df
 
 
-def get_inertia_ratings(minio_bucket: str, use_local_inputs: bool = True) -> pd.DataFrame:
-    """Unit Ek ratings for the inertia calculation (all sheets), from the repository inputs or MinIO."""
+def get_inertia_ratings(minio_bucket: str, use_local_inputs: bool = True, input_dir: str = "") -> pd.DataFrame:
+    """Unit Ek ratings for the inertia calculation (all sheets), from input_dir (the repository inputs when empty)
+    or MinIO."""
     if use_local_inputs:
-        source = Path(__file__).resolve().parent.parent / "inputs" / "general" / "inertia_ratings.xlsx"
+        source = Path(input_dir or REPOSITORY_INPUTS) / "general" / "inertia_ratings.xlsx"
     else:
         source = BytesIO(get_minio_service().download_object(minio_bucket, f"{INPUT_FOLDER}/general/inertia_ratings.xlsx"))
 
@@ -238,16 +243,16 @@ class RunInputs:
 
     @classmethod
     def load(cls, time_horizon: str, lf_settings_keys: list[str], use_local_inputs: bool, data_import_folder: str,
-             uap_time: datetime, uap_query_offset: str, inertia_enabled: bool) -> "RunInputs":
+             uap_time: datetime, uap_query_offset: str, inertia_enabled: bool, input_dir: str = "") -> "RunInputs":
         lf_settings = {key: get_loadflow_settings(key, elk_server=ELK_SERVER) for key in lf_settings_keys}
         assessed_elements_df, contingencies_df = get_input_data(time_horizon, INPUT_BUCKET, data_import_folder,
-                                                                use_local_inputs=use_local_inputs)
+                                                                use_local_inputs=use_local_inputs, input_dir=input_dir)
         uap_outages = get_uap_outages(time_horizon=time_horizon, uap_time=uap_time,
                                       uap_query_offset=uap_query_offset, index=ELK_UAP_INDEX)
         inertia_ratings = None
         if inertia_enabled:
             try:
-                inertia_ratings = get_inertia_ratings(INPUT_BUCKET, use_local_inputs=use_local_inputs)
+                inertia_ratings = get_inertia_ratings(INPUT_BUCKET, use_local_inputs=use_local_inputs, input_dir=input_dir)
             except Exception as error:
                 logger.error(f"Inertia ratings loading failed, inertia not calculated: {error}")
         return cls(lf_settings, assessed_elements_df, contingencies_df, uap_outages, inertia_ratings)

@@ -79,7 +79,7 @@ def main() -> None:
                             use_local_inputs=json.loads(USE_LOCAL_INPUT_LISTS.lower()),
                             data_import_folder=get_input_dir(time_horizon=TIME_HORIZON),
                             uap_time=uap_time, uap_query_offset=uap_offset_time,
-                            inertia_enabled=json.loads(CALCULATE_INERTIA.lower()))
+                            inertia_enabled=json.loads(CALCULATE_INERTIA.lower()), input_dir=INPUT_DIR)
     failed = []
     for number, task in enumerate(tasks, start=1):
         logger.info(f"OPI task {number}/{len(tasks)} starting: {TIME_HORIZON} {task.scenario_timestamp} v{task_version}")
