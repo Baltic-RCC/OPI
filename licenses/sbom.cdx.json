@@ -203,9 +203,12 @@
     {
       "bom-ref": "brcc-apis==1.6.0",
       "type": "library",
+      "supplier": {
+        "name": "Baltic RCC OÜ"
+      },
       "name": "brcc-apis",
       "version": "1.6.0",
-      "description": "Internal Baltic RCC package (ELK, MinIO, RabbitMQ, OPDM and EDX clients).",
+      "description": "Developed in-house by Baltic RCC (ELK, MinIO, RabbitMQ, OPDM and EDX clients).",
       "properties": [
         {
           "name": "opi:note",
@@ -216,9 +219,12 @@
     {
       "bom-ref": "brcc-n1-analysis==0.0.3",
       "type": "library",
+      "supplier": {
+        "name": "Baltic RCC OÜ"
+      },
       "name": "brcc-n1-analysis",
       "version": "0.0.3",
-      "description": "Internal Baltic RCC package (N-1 security analysis on pypowsybl, imported as loadflow_engine).",
+      "description": "Developed in-house by Baltic RCC (N-1 security analysis on pypowsybl, imported as loadflow_engine).",
       "properties": [
         {
           "name": "opi:note",

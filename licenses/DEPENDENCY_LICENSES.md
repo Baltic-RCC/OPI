@@ -3,7 +3,7 @@
 Software bill of materials for OPI 3.0.0 (`main`, commit `4232d06`), generated 2026-12-14 from `uv.lock`.
 
 - OPI itself is developed by Baltic RCC and licensed under MPL-2.0 (`LICENSE`). The repository contains no third-party source code; parts of the configuration code come from Baltic RCC's own EMF project (MPL-2.0).
-- At run time OPI installs 46 third-party open-source packages from PyPI and 2 internal Baltic RCC packages. None of them is stored in or distributed with this repository.
+- At run time OPI installs 46 third-party open-source packages from PyPI and 2 packages developed in-house by Baltic RCC (brcc-apis, brcc-n1-analysis). None of them is stored in or distributed with this repository.
 - Full licence and notice texts: `THIRD_PARTY_LICENSES.txt`. Machine-readable SBOM (CycloneDX 1.6): `sbom.cdx.json`.
 
 ## Licence summary
@@ -71,8 +71,8 @@ Installed for CPython 3.11, Linux x86_64. Direct = listed in `pyproject.toml`.
 | [word2number](https://pypi.org/project/word2number/1.1/) | 1.1 | MIT* |  | brcc-n1-analysis |
 | [xmltodict](https://pypi.org/project/xmltodict/1.0.4/) | 1.0.4 | MIT |  | opdm-api |
 | [zeep](https://pypi.org/project/zeep/4.3.3/) | 4.3.3 | MIT |  | edx, opdm-api |
-| brcc-apis | 1.6.0 | internal, not published | yes | opi |
-| brcc-n1-analysis | 0.0.3 | internal, not published | yes | opi |
+| brcc-apis | 1.6.0 | Baltic RCC in-house, not published | yes | opi |
+| brcc-n1-analysis | 0.0.3 | Baltic RCC in-house, not published | yes | opi |
 
 ## Notes
 
@@ -81,5 +81,5 @@ Installed for CPython 3.11, Linux x86_64. Direct = listed in `pyproject.toml`.
 - pypowsybl: The binary wheel bundles native libraries (PowSyBl Java code compiled with GraalVM native-image, OR-Tools with SCIP, SuiteSparse KLU, SUNDIALS) whose licences are not listed in the package metadata.
 - triplets: The package ships no licence file; its metadata declares MIT.
 - On Python 3.12+ networkx 3.7 replaces 3.6.1 (BSD-3-Clause).
-- brcc-apis and brcc-n1-analysis come from the Baltic RCC internal package index; they are not published and not distributed with OPI.
+- brcc-apis and brcc-n1-analysis are developed in-house by Baltic RCC and installed from its internal package index; they are not published and not distributed with OPI.
 - All PyPI packages were checked against `uv.lock`: every locked file hash matches the file published on PyPI.
