@@ -9,6 +9,7 @@ from opi.integrations import set_task_version
 from opi.outages import set_outage_corrections
 from opi.common import parse_app_properties
 from opi.assessment import OpiTask, RunInputs, OutagePlanIncompatibilityAssessment, get_loadflow_settings_keys
+from opi.report import get_report_tables, save_report_to_dir
 from opi.common import setup_logging, add_elk_handler
 from opi.region import MERGE_TYPE, ASSESSED_AREAS, EXTERNAL_AREAS
 import pypowsybl as pp
@@ -82,15 +83,22 @@ def main() -> None:
                             uap_time=uap_time, uap_query_offset=uap_offset_time,
                             inertia_enabled=json.loads(CALCULATE_INERTIA.lower()), input_dir=INPUT_DIR)
     failed = []
+    report_tables = []
     for number, task in enumerate(tasks, start=1):
         logger.info(f"OPI task {number}/{len(tasks)} starting: {TIME_HORIZON} {task.scenario_timestamp} v{task_version}")
         # Own context per task: its log metadata does not leak into the next task or the run summary
         task_context = contextvars.copy_context()
+        assessment = OutagePlanIncompatibilityAssessment(task, inputs)
         try:
-            task_context.run(OutagePlanIncompatibilityAssessment(task, inputs).run)
+            task_context.run(assessment.run)
         except Exception as e:
             task_context.run(logger.exception, f"OPI task {number}/{len(tasks)} failed: {task.scenario_timestamp}: {e}")
             failed.append(task.scenario_timestamp)
+        if OUTPUT_DIR and assessment.opi_results:
+            report_tables.append(get_report_tables(assessment.opi_results))
+
+    if OUTPUT_DIR:
+        save_report_to_dir(report_tables, TIME_HORIZON, OUTPUT_DIR)
 
     logger.info(f"OPI run finished: {len(tasks) - len(failed)}/{len(tasks)} timestamp(s) succeeded"
                 + (f", failed: {failed}" if failed else ""))

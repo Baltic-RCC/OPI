@@ -2,6 +2,8 @@ import logging
 import config
 from datetime import datetime
 from functools import cache
+from io import BytesIO
+from pathlib import Path
 from brcc_apis.elk_api import Elastic
 from opi.common import parse_app_properties
 from brcc_apis.minio_api import ObjectStorage
@@ -104,6 +106,14 @@ def send_excel_to_minio(excel_file, time_horizon):
     excel_file.name = f"{REPORT_FOLDER}/{time_horizon}/{excel_file.name}"
     get_minio_service().upload_object(file_path_or_file_object=excel_file, bucket_name=REPORT_BUCKET)
     logger.info(f"Sent results to Minio -> {REPORT_BUCKET}/{excel_file.name}")
+
+
+def save_to_dir(buffer: BytesIO, output_dir: str) -> Path:
+    """Saves the buffer under output_dir at its object name, with ':' (not allowed on Windows) replaced by '-'."""
+    path = Path(output_dir) / buffer.name.replace(":", "-")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(buffer.getvalue())
+    return path
 
 
 def get_all_minio_objects(bucket, folder):
