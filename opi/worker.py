@@ -65,7 +65,7 @@ def main() -> None:
 
     logger.info(f"OPI run: {TIME_HORIZON}, version {task_version}, {len(tasks)} timestamp(s): "
                 f"{[task.scenario_timestamp for task in tasks]}")
-    uap_time = get_uap_time(run_time, TIME_HORIZON, min(timestamps))
+    uap_time = get_uap_time(run_time, TIME_HORIZON, timestamps)
     if uap_time < run_time:
         logger.info(f"Assessed period started before the run time: UAP batch as of {uap_time:%Y-%m-%d %H:%M} "
                     f"(rerun of old data)")

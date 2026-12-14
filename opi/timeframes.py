@@ -37,15 +37,29 @@ def get_run_time(set_run_time: str, iso_offset: str) -> datetime:
     return run_time + isodate.parse_duration(iso_offset)
 
 
-def get_uap_time(run_time: datetime, time_horizon: str, first_timestamp: datetime) -> datetime:
-    """Time the UAP batch is taken at: the run time, or the start of the assessed period when that is earlier, so a
-    rerun of old data assesses the plan of that period, not the latest batch (which covers the coming period)."""
+def get_period_start(timestamp: datetime, time_horizon: str) -> datetime:
+    """Start of the period holding the timestamp: its OPC week Saturday (WK), 1st of its month (MO) or 1 Jan (YR)."""
+    day = datetime.combine(timestamp.date(), time())
     if time_horizon == 'YR':
-        period_start = datetime(first_timestamp.year, 1, 1)
-    else:
-        period_start = datetime.combine(first_timestamp.date(), time())
+        return day.replace(month=1, day=1)
+    if time_horizon == 'MO':
+        return day.replace(day=1)
 
-    return min(run_time, period_start)
+    return day - timedelta(days=(day.weekday() - 5) % 7)
+
+
+def get_uap_time(run_time: datetime, time_horizon: str, timestamps: list) -> datetime:
+    """Time the UAP batch is taken at: the run time, or the start of the assessed period when that is earlier, so a
+    rerun of old data assesses the plan of that period, not the latest batch (which covers the coming period).
+    Raises for a rerun spanning more than one period: one batch holds the plan of one period only."""
+    period_starts = sorted({get_period_start(timestamp, time_horizon) for timestamp in timestamps})
+    uap_time = min(run_time, period_starts[0])
+    if uap_time < run_time and len(period_starts) > 1:
+        raise ValueError(f"Rerun of old data spans {len(period_starts)} {time_horizon} periods "
+                         f"({', '.join(start.strftime('%Y-%m-%d') for start in period_starts)}): "
+                         f"one UAP batch holds one period's plan, run one period at a time")
+
+    return uap_time
 
 
 def calculate_critical_timestamps(uap_df: pd.DataFrame, candidates: List[pd.Timestamp]) -> List[pd.Timestamp]:
@@ -184,7 +198,7 @@ def get_opi_yr_timestamps(run_time: datetime, timestamps_per_day: list, uap_quer
         logger.error(f"YR_SEASONS does not cover the whole Y-1 year {year}, timestamps not calculated")
         return []
 
-    uap_df = query_elk_uap(time_horizon='YR', uap_time=get_uap_time(run_time, 'YR', datetime(year, 1, 1)),
+    uap_df = query_elk_uap(time_horizon='YR', uap_time=get_uap_time(run_time, 'YR', [datetime(year, 1, 1)]),
                            uap_query_offset=uap_query_offset or get_uap_offset_time(None, 'YR'))
     if uap_df is None:
         logger.error("No Y-1 UAP batch found, timestamps not calculated")
