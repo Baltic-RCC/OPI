@@ -21,6 +21,7 @@ from opi.integrations import (get_all_minio_objects, query_data, download_models
                               ELK_SERVER, ELK_UAP_INDEX, INPUT_BUCKET, INPUT_FOLDER, MODEL_EXPORT_BUCKET, MODEL_EXPORT_FOLDER)
 from opi.timeframes import get_opi_week_number, get_result_opi_year
 from opi.integrations import send_opi_results_to_elk, send_to_rabbit, SAR_BUCKET, SAR_FOLDER, RMQ_EXCHANGE_SAR
+from opi.integrations import REPORT_FOLDER
 from opi.common import log_context
 from opi.region import (MERGE_TYPE, ASSESSED_AREAS, EXTERNAL_AREAS, AREA_TSO_NAMES, EXPORT_NAME_REPLACE,
                         normalize_area)
@@ -215,6 +216,7 @@ class OpiTask:
     model_version: str
     validate_models: bool
     send_to_elk: bool
+    output_dir: str
     import_minio_models: bool
     reconnect_outages: bool
     export_models: bool
@@ -323,6 +325,8 @@ class OutagePlanIncompatibilityAssessment:
                 logger.error(f"Inertia calculation failed: {error}")
         if self.opi_results:
             self.update_result_metadata()
+            if task.output_dir:
+                self.save_results_to_dir(task.output_dir)
 
             if task.send_to_elk is True:
                 if not self.send_results_to_elk():
@@ -851,6 +855,17 @@ class OutagePlanIncompatibilityAssessment:
                 result_df['opi_month'] = str(timestamp.month)
                 result_df['opi_year'] = get_result_opi_year(timestamp, self.task.time_horizon, self.task.opi_year)
 
+
+    def save_results_to_dir(self, output_dir: str) -> None:
+        """Result tables of the timestamp as CSV, one file per opi-* index, next to the report in output_dir."""
+        folder = (Path(output_dir) / REPORT_FOLDER / self.task.time_horizon
+                  / f"{self.task.timestamp:%Y%m%dT%H%M}Z_v{self.task.task_version}")
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, result_df in self.opi_results.items():
+            if not result_df.empty:
+                # BOM so that Excel reads the UTF-8 names
+                result_df.to_csv(folder / f"{name}.csv", index=False, encoding="utf-8-sig")
+        logger.info(f"Results saved to {folder}")
 
     def send_results_to_elk(self):
 

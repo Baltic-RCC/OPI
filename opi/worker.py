@@ -55,6 +55,7 @@ def main() -> None:
                      model_version=MODEL_VERSION,
                      validate_models=json.loads(VALIDATE_MODELS.lower()),
                      send_to_elk=json.loads(SEND_TO_ELK.lower()),
+                     output_dir=OUTPUT_DIR,
                      import_minio_models=json.loads(USE_MINIO_YR_MODELS.lower()),
                      reconnect_outages=json.loads(RECONNECT_NON_UAP_OUTAGES.lower()),
                      export_models=json.loads(EXPORT_MODELS_TO_MINIO.lower()),
