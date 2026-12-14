@@ -17,7 +17,7 @@ from opi.network import get_system_balance, get_cross_border_flows, get_tie_line
 import pypowsybl as pp
 import zipfile
 from opi.integrations import (get_all_minio_objects, query_data, download_models_from_minio,
-                              get_lf_settings_manager, minio_service, YR_MODEL_BUCKET, YR_MODEL_FOLDER,
+                              get_lf_settings_manager, get_minio_service, YR_MODEL_BUCKET, YR_MODEL_FOLDER,
                               ELK_SERVER, ELK_UAP_INDEX, INPUT_BUCKET, INPUT_FOLDER, MODEL_EXPORT_BUCKET, MODEL_EXPORT_FOLDER)
 from opi.timeframes import get_opi_week_number, get_result_opi_year
 from opi.integrations import send_opi_results_to_elk, send_to_rabbit, SAR_BUCKET, SAR_FOLDER, RMQ_EXCHANGE_SAR
@@ -139,15 +139,20 @@ def contingencies_from_dataframe(data: str | pd.DataFrame) -> List[Contingency]:
 
 
 def get_loadflow_settings(lf_parameters_key: str, elk_server: str) -> tuple[pp.loadflow.Parameters, pp.security.Parameters]:
-    """LF parameters from the ELK settings manager, the repository set of the same name as fallback, and SA parameters."""
-    try:
-        lf_settings_manager = get_lf_settings_manager(elk_server, lf_parameters_key)
-        lf_parameters = lf_settings_manager.build_pypowsybl_parameters()
-        logger.info(f"LF settings loaded from Elasticsearch settings manager: {lf_parameters_key}")
-    except Exception as error:
-        logger.error(f"LF settings retrieving from Elasticsearch failed: {error}")
-        logger.info(f"Using LF settings defined in repository: {lf_parameters_key}")
+    """LF parameters from the ELK settings manager, the repository set of the same name as fallback or without ELK,
+    and SA parameters."""
+    if not elk_server:
+        logger.info(f"ELK not configured, using LF settings defined in repository: {lf_parameters_key}")
         lf_parameters = getattr(opi_lf_parameters, lf_parameters_key)
+    else:
+        try:
+            lf_settings_manager = get_lf_settings_manager(elk_server, lf_parameters_key)
+            lf_parameters = lf_settings_manager.build_pypowsybl_parameters()
+            logger.info(f"LF settings loaded from Elasticsearch settings manager: {lf_parameters_key}")
+        except Exception as error:
+            logger.error(f"LF settings retrieving from Elasticsearch failed: {error}")
+            logger.info(f"Using LF settings defined in repository: {lf_parameters_key}")
+            lf_parameters = getattr(opi_lf_parameters, lf_parameters_key)
 
     sa_parameters = pp.security.Parameters(load_flow_parameters=lf_parameters,
                                            provider_parameters=opi_lf_parameters.SA_PROVIDER)
@@ -178,9 +183,9 @@ def get_input_data(time_horizon: str, minio_bucket: str, data_import_folder: str
         contingency_df = pd.read_excel(contingencies_path)
     else:
         assessed_element_df = pd.read_excel(
-            BytesIO(minio_service.download_object(minio_bucket, f'{data_import_folder}/assessed_element_list.xlsx')))
+            BytesIO(get_minio_service().download_object(minio_bucket, f'{data_import_folder}/assessed_element_list.xlsx')))
         contingency_df = pd.read_excel(
-            BytesIO(minio_service.download_object(minio_bucket, f'{data_import_folder}/contingency_list.xlsx')))
+            BytesIO(get_minio_service().download_object(minio_bucket, f'{data_import_folder}/contingency_list.xlsx')))
 
     return assessed_element_df, contingency_df
 
@@ -190,7 +195,7 @@ def get_inertia_ratings(minio_bucket: str, use_local_inputs: bool = True) -> pd.
     if use_local_inputs:
         source = Path(__file__).resolve().parent.parent / "inputs" / "general" / "inertia_ratings.xlsx"
     else:
-        source = BytesIO(minio_service.download_object(minio_bucket, f"{INPUT_FOLDER}/general/inertia_ratings.xlsx"))
+        source = BytesIO(get_minio_service().download_object(minio_bucket, f"{INPUT_FOLDER}/general/inertia_ratings.xlsx"))
 
     return pd.concat(pd.read_excel(source, sheet_name=None).values(), ignore_index=True)
 
@@ -746,7 +751,7 @@ class OutagePlanIncompatibilityAssessment:
             if not replaced:
                 logger.warning(f"No version field in model name {model_name}, exported with the source version")
             model_buffer.name = f"{folder}/{self.task.time_horizon}/OPI_{model_name}_{uuid.uuid4()}.zip"
-            minio_service.upload_object(file_path_or_file_object=model_buffer, bucket_name=bucket)
+            get_minio_service().upload_object(file_path_or_file_object=model_buffer, bucket_name=bucket)
             self.exported_model_reference = model_buffer.name
             logger.info(f"OPI model saved to MinIO: {bucket}/{model_buffer.name}")
         except Exception as error:
@@ -818,7 +823,7 @@ class OutagePlanIncompatibilityAssessment:
             sar_buffer = BytesIO(sar)
             sar_buffer.name = (f"{SAR_FOLDER}/{task.time_horizon}/{task.timestamp:%Y%m%d}/SAR_{task.timestamp:%Y%m%dT%H%M}Z_"
                                f"{task.time_horizon}_{task.task_version}_{uuid.uuid4()}.xml")
-            minio_service.upload_object(file_path_or_file_object=sar_buffer, bucket_name=SAR_BUCKET)
+            get_minio_service().upload_object(file_path_or_file_object=sar_buffer, bucket_name=SAR_BUCKET)
             logger.info(f"SAR profile saved to MinIO: {SAR_BUCKET}/{sar_buffer.name}")
 
     def update_result_metadata(self):

@@ -1,6 +1,7 @@
 import logging
 import config
 from datetime import datetime
+from functools import cache
 from brcc_apis.elk_api import Elastic
 from opi.common import parse_app_properties
 from brcc_apis.minio_api import ObjectStorage
@@ -12,8 +13,20 @@ parse_app_properties(caller_globals=globals(), path=config.paths.integrations.mi
 parse_app_properties(caller_globals=globals(), path=config.paths.integrations.rabbit)
 
 
-minio_service = ObjectStorage(server=OBJECTSTORAGE_URL, username=OBJECTSTORAGE_USERNAME, password=OBJECTSTORAGE_PASSWORD)
-elastic_service = Elastic(server=ELK_SERVER, api_key=ELK_API_KEY)
+@cache
+def get_minio_service() -> ObjectStorage:
+    """MinIO client, created on first use; raises when MinIO is not configured."""
+    if not OBJECTSTORAGE_URL:
+        raise RuntimeError("OBJECTSTORAGE_URL is empty, MinIO is not configured")
+    return ObjectStorage(server=OBJECTSTORAGE_URL, username=OBJECTSTORAGE_USERNAME, password=OBJECTSTORAGE_PASSWORD)
+
+
+@cache
+def get_elastic_service() -> Elastic:
+    """ELK client, created on first use; raises when ELK is not configured."""
+    if not ELK_SERVER:
+        raise RuntimeError("ELK_SERVER is empty, ELK is not configured")
+    return Elastic(server=ELK_SERVER, api_key=ELK_API_KEY)
 
 
 def query_data(metadata_query: dict, query_filter: str = None, index: str = ELK_MERGE_REPORT_INDEX, size: str = '10000', sort: dict=None, scroll='1m'):
@@ -62,17 +75,17 @@ def query_data(metadata_query: dict, query_filter: str = None, index: str = ELK_
         query = {"bool": {"must": match_and_term_list}}
 
     # Return query results
-    response = elastic_service.client.search(index=index, query=query, size=size, sort=sort, scroll=scroll)
+    response = get_elastic_service().client.search(index=index, query=query, size=size, sort=sort, scroll=scroll)
     hits = response["hits"]["hits"]
     content_list = [content["_source"] for content in hits]
     if scroll:
         scroll_id = response['_scroll_id']
         while len(hits) > 0:
-            response = elastic_service.client.scroll(scroll_id=scroll_id, scroll=scroll)
+            response = get_elastic_service().client.scroll(scroll_id=scroll_id, scroll=scroll)
             hits = response["hits"]["hits"]
             if hits:
                 content_list.extend([content["_source"] for content in hits])
-        elastic_service.client.clear_scroll(scroll_id=response['_scroll_id'])
+        get_elastic_service().client.clear_scroll(scroll_id=response['_scroll_id'])
 
     return content_list
 
@@ -81,7 +94,7 @@ def download_models_from_minio(minio_bucket=MERGED_MODEL_BUCKET, minio_folder: l
 
     content_list = []
     for reference in minio_folder:
-        content = minio_service.download_object(minio_bucket, reference)
+        content = get_minio_service().download_object(minio_bucket, reference)
         content_list.append(content)
 
     return content_list
@@ -89,14 +102,14 @@ def download_models_from_minio(minio_bucket=MERGED_MODEL_BUCKET, minio_folder: l
 
 def send_excel_to_minio(excel_file, time_horizon):
     excel_file.name = f"{REPORT_FOLDER}/{time_horizon}/{excel_file.name}"
-    minio_service.upload_object(file_path_or_file_object=excel_file, bucket_name=REPORT_BUCKET)
+    get_minio_service().upload_object(file_path_or_file_object=excel_file, bucket_name=REPORT_BUCKET)
     logger.info(f"Sent results to Minio -> {REPORT_BUCKET}/{excel_file.name}")
 
 
 def get_all_minio_objects(bucket, folder):
     """Lists objects in folder with the scenario time from their name, without downloading; other names are skipped."""
     objects = []
-    for item in minio_service.list_objects(bucket_name=bucket, prefix=folder):
+    for item in get_minio_service().list_objects(bucket_name=bucket, prefix=folder):
         name = item.object_name.split('/')[-1]
         try:
             ts = datetime.strptime(name.split('.')[0][11:].split('Z')[0], "%Y%m%dT%H%M")
@@ -110,7 +123,7 @@ def get_all_minio_objects(bucket, folder):
 
 def get_docs_by_query(index, query, size=10000, return_df=True):
     logging.getLogger('elastic_transport.transport').disabled = True
-    return elastic_service.get_docs_by_query(index=index, query=query, size=size, return_df=return_df)
+    return get_elastic_service().get_docs_by_query(index=index, query=query, size=size, return_df=return_df)
 
 
 def get_lf_settings_manager(elk_server, lf_parameters_key):
@@ -138,7 +151,7 @@ def send_opi_results_to_elk(results: dict, time_horizon: str, timestamp: str):
             continue
         data = df.to_dict('records')
         logging.getLogger('brcc_apis.elk_api').disabled = True
-        response = elastic_service.send_to_elastic_bulk(index=f"opi-{name}", json_message_list=data, server=ELK_SERVER, api_key=ELK_API_KEY)
+        response = get_elastic_service().send_to_elastic_bulk(index=f"opi-{name}", json_message_list=data, server=ELK_SERVER, api_key=ELK_API_KEY)
         response_list.append(response)
         if response is False:
             logger.error(f"Failed sending data to index 'opi-{name}'")
@@ -170,7 +183,10 @@ def send_to_rabbit(payload: bytes, exchange: str, headers: dict) -> bool:
 def set_task_version(timestamps, time_horizon: str, set_version: str = None):
 
     set_version = str(set_version or "").strip()
-    if set_version.upper() in ("", "LATEST"):
+    if set_version.upper() in ("", "LATEST") and not ELK_SERVER:
+        logger.warning("ELK not configured, result version 1")
+        task_version = 1
+    elif set_version.upper() in ("", "LATEST"):
         timestamp_list = [ts.isoformat() for ts in timestamps]
         query = {"bool": {"must": [{"exists": {"field": "@version"}},
                                    {"terms": {"@scenario_timestamp": timestamp_list}},

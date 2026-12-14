@@ -28,6 +28,9 @@ def main() -> None:
     logger.info(f"pypowsybl {pp.__version__}")
     # region.properties is parsed at import, before logging is set up
     logger.info(f"OPI region: {MERGE_TYPE} models, assessed areas {ASSESSED_AREAS}, external areas {EXTERNAL_AREAS}")
+    if json.loads(SEND_TO_ELK.lower()) and not ELK_SERVER:
+        logger.error("SEND_TO_ELK is on but ELK_SERVER is empty, exiting worker")
+        sys.exit(1)
 
     # One run time for the timestamps, the UAP query and the Y-1 year; RUN_TIME set for a rerun of old data
     run_time = get_run_time(RUN_TIME, RUN_TIME_OFFSET)
