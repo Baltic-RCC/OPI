@@ -21,7 +21,7 @@ from opi.integrations import (get_all_minio_objects, query_data, download_models
                               ELK_SERVER, ELK_UAP_INDEX, INPUT_BUCKET, INPUT_FOLDER, MODEL_EXPORT_BUCKET, MODEL_EXPORT_FOLDER)
 from opi.timeframes import get_opi_week_number, get_result_opi_year
 from opi.integrations import send_opi_results_to_elk, send_to_rabbit, SAR_BUCKET, SAR_FOLDER, RMQ_EXCHANGE_SAR
-from opi.integrations import REPORT_FOLDER
+from opi.integrations import REPORT_FOLDER, save_to_dir
 from opi.common import log_context
 from opi.region import (MERGE_TYPE, ASSESSED_AREAS, EXTERNAL_AREAS, AREA_TSO_NAMES, EXPORT_NAME_REPLACE,
                         normalize_area)
@@ -721,7 +721,8 @@ class OutagePlanIncompatibilityAssessment:
         logger.info(f"OPI calculation completed")
 
     def export_model_to_minio(self, bucket: str, folder: str) -> None:
-        """Save OPI outage variant to MinIO: original EQ, TP and boundary files with updated SSH per TSO and SV."""
+        """Save OPI outage variant to MinIO, or to OUTPUT_DIR when set: original EQ, TP and boundary files with updated
+        SSH per TSO and SV."""
         network = self.security_service.network
         try:
             network.set_working_variant(self.outage_configuration_id)
@@ -760,17 +761,20 @@ class OutagePlanIncompatibilityAssessment:
             if not replaced:
                 logger.warning(f"No version field in model name {model_name}, exported with the source version")
             model_buffer.name = f"{folder}/{self.task.time_horizon}/OPI_{model_name}_{uuid.uuid4()}.zip"
-            get_minio_service().upload_object(file_path_or_file_object=model_buffer, bucket_name=bucket)
-            self.exported_model_reference = model_buffer.name
-            logger.info(f"OPI model saved to MinIO: {bucket}/{model_buffer.name}")
+            if self.task.output_dir:
+                logger.info(f"OPI model saved to {save_to_dir(model_buffer, self.task.output_dir)}")
+            else:
+                get_minio_service().upload_object(file_path_or_file_object=model_buffer, bucket_name=bucket)
+                self.exported_model_reference = model_buffer.name
+                logger.info(f"OPI model saved to MinIO: {bucket}/{model_buffer.name}")
         except Exception as error:
-            logger.exception(f"OPI model export to MinIO failed: {error!r}")
+            logger.exception(f"OPI model export failed: {error!r}")
         finally:
             network.set_working_variant('InitialState')
 
     def provide_sar(self) -> None:
-        """SecurityAnalysisResult (NC) profile of the violations sent to opi-violations, to RabbitMQ and/or MinIO;
-        nothing without violations."""
+        """SecurityAnalysisResult (NC) profile of the violations sent to opi-violations, to RabbitMQ and/or MinIO
+        (OUTPUT_DIR when set); nothing without violations."""
         from nc_data_exchange import profile_constructor
         from nc_data_exchange.profiles.SecurityAnalysisResult import BaseCasePowerFlowResult, ContingencyPowerFlowResult
 
@@ -819,7 +823,7 @@ class OutagePlanIncompatibilityAssessment:
 
         if task.sar_to_rmq and not self.exported_model_reference:
             logger.error("SAR profile not sent to RabbitMQ: no exported OPI model to reference "
-                         "(EXPORT_MODELS_TO_MINIO off or the export failed)")
+                         "(EXPORT_MODELS_TO_MINIO off, OUTPUT_DIR set or the export failed)")
         elif task.sar_to_rmq:
             headers = {"message-type": "SAR", "message-id": str(uuid.uuid4()),
                        "sent-at": datetime.now(timezone.utc).isoformat(), "source-module": "opi",
@@ -832,8 +836,11 @@ class OutagePlanIncompatibilityAssessment:
             sar_buffer = BytesIO(sar)
             sar_buffer.name = (f"{SAR_FOLDER}/{task.time_horizon}/{task.timestamp:%Y%m%d}/SAR_{task.timestamp:%Y%m%dT%H%M}Z_"
                                f"{task.time_horizon}_{task.task_version}_{uuid.uuid4()}.xml")
-            get_minio_service().upload_object(file_path_or_file_object=sar_buffer, bucket_name=SAR_BUCKET)
-            logger.info(f"SAR profile saved to MinIO: {SAR_BUCKET}/{sar_buffer.name}")
+            if task.output_dir:
+                logger.info(f"SAR profile saved to {save_to_dir(sar_buffer, task.output_dir)}")
+            else:
+                get_minio_service().upload_object(file_path_or_file_object=sar_buffer, bucket_name=SAR_BUCKET)
+                logger.info(f"SAR profile saved to MinIO: {SAR_BUCKET}/{sar_buffer.name}")
 
     def update_result_metadata(self):
 
