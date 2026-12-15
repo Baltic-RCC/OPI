@@ -122,11 +122,11 @@ def get_all_minio_objects(bucket, folder):
     objects = []
     for item in get_minio_service().list_objects(bucket_name=bucket, prefix=folder):
         name = item.object_name.split('/')[-1]
-        try:
-            ts = datetime.strptime(name.split('.')[0][11:].split('Z')[0], "%Y%m%dT%H%M")
-        except ValueError:
+        match = re.search(r"(\d{8}T\d{4})Z", name)
+        if not match:
             logger.warning(f"Skipping MinIO object with unexpected name: {item.object_name}")
             continue
+        ts = datetime.strptime(match.group(1), "%Y%m%dT%H%M")
         objects.append({"@scenario_timestamp": ts, "name": name, "object_name": item.object_name,
                         "last_modified": item.last_modified})
     return objects
