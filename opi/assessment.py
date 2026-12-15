@@ -747,6 +747,10 @@ class OutagePlanIncompatibilityAssessment:
                     new_name = next(n for n in original.namelist() if original_part in n)
                     for old, new in EXPORT_NAME_REPLACE.items():
                         new_name = new_name.replace(old, new)
+                    # Source profile stored as plain XML: no zip per profile
+                    if not new_name.endswith(".zip"):
+                        model_zip.writestr(new_name, exported.read(name))
+                        continue
                     profile_buffer = BytesIO()
                     with zipfile.ZipFile(profile_buffer, "w", zipfile.ZIP_DEFLATED) as profile_zip:
                         profile_zip.writestr(new_name.replace(".zip", ".xml"), exported.read(name))

@@ -3,7 +3,7 @@ import logging
 import pandas as pd
 from io import BytesIO
 import pypowsybl as pp
-from zipfile import ZipFile, ZIP_DEFLATED
+from zipfile import ZipFile, ZIP_DEFLATED, is_zipfile
 from xml.etree import ElementTree
 from pypowsybl.network import ElementType
 from loadflow_engine.helper import get_network_elements
@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 def unzip_zipped_profiles(path_or_buffer: str):
     """
-    Extracts zipped profiles of a model.
+    Extracts zipped profiles of a model; profiles stored as plain XML are copied as is.
     Detects automatically if the zipped folder is read from file bath or BytesIO buffer.
     :param path_or_buffer: path of zipped model or BytesIO buffer
     :return: output_zip_buffer
@@ -40,14 +40,17 @@ def unzip_zipped_profiles(path_or_buffer: str):
         with ZipFile(output_zip_buffer, 'w', ZIP_DEFLATED) as new_zip:
             # Iterate trough each file in the original zip
             for file_name in original_zip.namelist():
+                file_data = original_zip.read(file_name)
+                if not is_zipfile(BytesIO(file_data)):
+                    new_zip.writestr(file_name, file_data)
+                    continue
                 # Read the zipped xml file
-                with original_zip.open(file_name) as zipped_xml_file:
-                    with ZipFile(zipped_xml_file) as zipped_xml:
-                        # Extract each file and add it to the new zip
-                        for xml_file_name in zipped_xml.namelist():
-                            xml_data = zipped_xml.read(xml_file_name)
-                            # Add unzipped XML file to the new zip
-                            new_zip.writestr(xml_file_name, xml_data)
+                with ZipFile(BytesIO(file_data)) as zipped_xml:
+                    # Extract each file and add it to the new zip
+                    for xml_file_name in zipped_xml.namelist():
+                        xml_data = zipped_xml.read(xml_file_name)
+                        # Add unzipped XML file to the new zip
+                        new_zip.writestr(xml_file_name, xml_data)
 
     output_zip_buffer.seek(0)
 
@@ -142,16 +145,14 @@ def get_power_losses(network: pp.network, by_region: bool = False, present_igms:
 def get_boundary_iso_codes(model_data: bytes) -> dict[str, tuple[str, str]]:
     """Boundary node name (X-node) -> (fromEndIsoCode, toEndIsoCode), read from the boundary set in the model zip."""
     iso_codes = {}
-    with ZipFile(BytesIO(model_data)) as model_zip:
-        for name in model_zip.namelist():
-            with ZipFile(model_zip.open(name)) as profile_zip:
-                for xml_name in profile_zip.namelist():
-                    if not re.search(r'(EQ|TP)_?BD', xml_name.upper()):
-                        continue
-                    for node in ElementTree.parse(profile_zip.open(xml_name)).getroot():
-                        fields = {child.tag.rsplit('.', 1)[-1]: child.text for child in node}
-                        if 'fromEndIsoCode' in fields:
-                            iso_codes[fields.get('name')] = (fields['fromEndIsoCode'], fields.get('toEndIsoCode'))
+    with ZipFile(unzip_zipped_profiles(BytesIO(model_data))) as model_zip:
+        for xml_name in model_zip.namelist():
+            if not re.search(r'(EQ|TP)_?BD', xml_name.upper()):
+                continue
+            for node in ElementTree.parse(model_zip.open(xml_name)).getroot():
+                fields = {child.tag.rsplit('.', 1)[-1]: child.text for child in node}
+                if 'fromEndIsoCode' in fields:
+                    iso_codes[fields.get('name')] = (fields['fromEndIsoCode'], fields.get('toEndIsoCode'))
 
     return iso_codes
 
