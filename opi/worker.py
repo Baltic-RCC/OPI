@@ -54,6 +54,7 @@ def main() -> None:
                      opi_year=opi_year,
                      task_version=task_version,
                      model_version=MODEL_VERSION,
+                     model_dir=MODEL_DIR,
                      validate_models=json.loads(VALIDATE_MODELS.lower()),
                      send_to_elk=json.loads(SEND_TO_ELK.lower()),
                      output_dir=OUTPUT_DIR,

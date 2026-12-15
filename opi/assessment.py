@@ -21,7 +21,7 @@ from opi.integrations import (get_all_minio_objects, query_data, download_models
                               ELK_SERVER, ELK_UAP_INDEX, INPUT_BUCKET, INPUT_FOLDER, MODEL_EXPORT_BUCKET, MODEL_EXPORT_FOLDER)
 from opi.timeframes import get_opi_week_number, get_result_opi_year
 from opi.integrations import send_opi_results_to_elk, send_to_rabbit, SAR_BUCKET, SAR_FOLDER, RMQ_EXCHANGE_SAR
-from opi.integrations import REPORT_FOLDER, save_to_dir
+from opi.integrations import REPORT_FOLDER, save_to_dir, get_local_models
 from opi.common import log_context
 from opi.region import (MERGE_TYPE, ASSESSED_AREAS, EXTERNAL_AREAS, AREA_TSO_NAMES, EXPORT_NAME_REPLACE,
                         normalize_area)
@@ -214,6 +214,7 @@ class OpiTask:
     opi_year: str
     task_version: int
     model_version: str
+    model_dir: str
     validate_models: bool
     send_to_elk: bool
     output_dir: str
@@ -419,8 +420,24 @@ class OutagePlanIncompatibilityAssessment:
     def get_opi_model(self):
         logger.info("Retrieving model")
 
+        # Local model folder: model by the scenario time in its file name, Y-1 the one of the timestamp's season
+        if self.task.model_dir:
+            models = get_local_models(self.task.model_dir)
+            if self.task.time_horizon == 'YR':
+                matches = select_yr_models(models, self.task.scenario_timestamp)
+            else:
+                matches = [item for item in models if item['@scenario_timestamp'] == self.task.timestamp]
+            if not matches:
+                raise ValueError(f"Model for {self.task.scenario_timestamp} not found in {self.task.model_dir}")
+            model = max(matches, key=lambda item: item['last_modified'])
+            if len(matches) > 1:
+                logger.warning(f"{len(matches)} models for {model['@scenario_timestamp']} in {self.task.model_dir}, "
+                               f"using latest modified: {model['name']}")
+            model_data = [model['path'].read_bytes()]
+            logger.info(f"Model retrieved: {model['path']}")
+
         # Y-1 fallback: model of the timestamp's season from the MinIO folder
-        if self.task.import_minio_models and self.task.time_horizon == 'YR':
+        elif self.task.import_minio_models and self.task.time_horizon == 'YR':
             bucket, folder = YR_MODEL_BUCKET, f'{YR_MODEL_FOLDER}/{self.task.opi_year}/'
             matches = select_yr_models(get_all_minio_objects(bucket=bucket, folder=folder), self.task.scenario_timestamp)
             if not matches:

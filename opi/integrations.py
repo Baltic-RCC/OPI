@@ -1,3 +1,4 @@
+import re
 import logging
 import config
 from datetime import datetime
@@ -129,6 +130,21 @@ def get_all_minio_objects(bucket, folder):
         objects.append({"@scenario_timestamp": ts, "name": name, "object_name": item.object_name,
                         "last_modified": item.last_modified})
     return objects
+
+
+def get_local_models(model_dir: str) -> list[dict]:
+    """Model zips in model_dir with the scenario time (yyyymmddThhmmZ) from their name; other zips are skipped."""
+    models = []
+    for path in sorted(Path(model_dir).iterdir()):
+        if path.suffix.lower() != ".zip":
+            continue
+        match = re.search(r"(\d{8}T\d{4})Z", path.name)
+        if not match:
+            logger.warning(f"Skipping model file without scenario time in its name: {path}")
+            continue
+        models.append({"@scenario_timestamp": datetime.strptime(match.group(1), "%Y%m%dT%H%M"), "name": path.name,
+                       "path": path, "last_modified": path.stat().st_mtime})
+    return models
 
 
 def get_docs_by_query(index, query, size=10000, return_df=True):
