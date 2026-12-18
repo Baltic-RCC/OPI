@@ -3,7 +3,7 @@ import logging
 import pandas as pd
 import isodate
 import config
-from datetime import datetime, timedelta, time
+from datetime import datetime, timedelta, time, timezone
 from functools import cache
 from typing import List
 from opi.common import parse_app_properties
@@ -26,6 +26,40 @@ def get_yr_config() -> dict:
         seasons.append((name.strip(), pd.Timestamp(first.strip()), pd.Timestamp(last.strip())))
     yr_config['YR_SEASONS'] = seasons
     return yr_config
+
+
+def get_run_time(set_run_time: str, iso_offset: str) -> datetime:
+    """Run time: RUN_TIME when set (rerun of old data), otherwise now; RUN_TIME_OFFSET added to both."""
+    run_time = datetime.fromisoformat(set_run_time.strip()) if set_run_time.strip() else datetime.now()
+    if run_time.tzinfo is not None:
+        run_time = run_time.astimezone(timezone.utc).replace(tzinfo=None)
+
+    return run_time + isodate.parse_duration(iso_offset)
+
+
+def get_period_start(timestamp: datetime, time_horizon: str) -> datetime:
+    """Start of the period holding the timestamp: its OPC week Saturday (WK), 1st of its month (MO) or 1 Jan (YR)."""
+    day = datetime.combine(timestamp.date(), time())
+    if time_horizon == 'YR':
+        return day.replace(month=1, day=1)
+    if time_horizon == 'MO':
+        return day.replace(day=1)
+
+    return day - timedelta(days=(day.weekday() - 5) % 7)
+
+
+def get_uap_time(run_time: datetime, time_horizon: str, timestamps: list) -> datetime:
+    """Time the UAP batch is taken at: the run time, or the start of the assessed period when that is earlier, so a
+    rerun of old data assesses the plan of that period, not the latest batch (which covers the coming period).
+    Raises for a rerun spanning more than one period: one batch holds the plan of one period only."""
+    period_starts = sorted({get_period_start(timestamp, time_horizon) for timestamp in timestamps})
+    uap_time = min(run_time, period_starts[0])
+    if uap_time < run_time and len(period_starts) > 1:
+        raise ValueError(f"Rerun of old data spans {len(period_starts)} {time_horizon} periods "
+                         f"({', '.join(start.strftime('%Y-%m-%d') for start in period_starts)}): "
+                         f"one UAP batch holds one period's plan, run one period at a time")
+
+    return uap_time
 
 
 def calculate_critical_timestamps(uap_df: pd.DataFrame, candidates: List[pd.Timestamp]) -> List[pd.Timestamp]:
@@ -95,31 +129,24 @@ def parse_set_timestamps(timestamp_str: str, timestamps_per_day: list):
     return [pd.Timestamp(dt) for dt in timestamps]
 
 
-def get_opi_timestamps(iso_offset: str, timestamps_per_day: list, time_horizon: str, set_timestamps=None,
+def get_opi_timestamps(run_time: datetime, timestamps_per_day: list, time_horizon: str, set_timestamps=None,
                        uap_query_offset: str = None) -> List[pd.Timestamp]:
     # TODO update logic to be fool proof
     if set_timestamps:
         critical_timestamps = parse_set_timestamps(set_timestamps, timestamps_per_day)
     elif time_horizon == 'WK':
-        critical_timestamps = get_opi_1w_timestamps(iso_offset, timestamps_per_day)
+        critical_timestamps = get_opi_1w_timestamps(run_time, timestamps_per_day)
     elif time_horizon == 'MO':
-        critical_timestamps = get_opi_1m_timestamps(iso_offset, timestamps_per_day)
+        critical_timestamps = get_opi_1m_timestamps(run_time, timestamps_per_day)
     elif time_horizon == 'YR':
-        critical_timestamps = get_opi_yr_timestamps(iso_offset, timestamps_per_day, uap_query_offset)
+        critical_timestamps = get_opi_yr_timestamps(run_time, timestamps_per_day, uap_query_offset)
     else:
         critical_timestamps = None
 
     return critical_timestamps
 
 
-def get_opi_1w_timestamps(iso_duration: str, timestamps_per_day: list):
-
-    # Get run week
-    timehorizon_offset = isodate.parse_duration(iso_duration)
-    now = datetime.now()
-
-    # OLD Added 7 day time delta to not change existing code that calculated for run day for WK
-    run_time = now + timehorizon_offset
+def get_opi_1w_timestamps(run_time: datetime, timestamps_per_day: list):
 
     # Find upcoming Saturday
     days_until_saturday = (5 - run_time.weekday() + 7) % 7
@@ -137,12 +164,7 @@ def get_opi_1w_timestamps(iso_duration: str, timestamps_per_day: list):
     return timestamps
 
 
-def get_opi_1m_timestamps(iso_duration: str, hours_per_day: list):
-
-    # Get current date
-    timehorizon_offset = isodate.parse_duration(iso_duration)
-    now = datetime.now()
-    run_time = now + timehorizon_offset
+def get_opi_1m_timestamps(run_time: datetime, hours_per_day: list):
 
     # Find first day of upcoming month
     next_month = run_time.month % 12 + 1
@@ -165,9 +187,9 @@ def get_opi_1m_timestamps(iso_duration: str, hours_per_day: list):
     return timestamps
 
 
-def get_opi_yr_timestamps(iso_offset: str, timestamps_per_day: list, uap_query_offset: str = None) -> List[pd.Timestamp]:
+def get_opi_yr_timestamps(run_time: datetime, timestamps_per_day: list, uap_query_offset: str = None) -> List[pd.Timestamp]:
     """Y-1 timestamps of the target year: one per set of active outages new in its season, from the latest Y-1 UAP."""
-    year = get_opi_yr_year(iso_offset)
+    year = get_opi_yr_year(run_time)
     logger.info(f"OPI Y-1 year: {year}")
     set_hours = [time(hour=int(hour.split(':')[0]), minute=int(hour.split(':')[1])) for hour in timestamps_per_day]
     candidates = sorted(pd.Timestamp(datetime.combine(day, h))
@@ -176,7 +198,7 @@ def get_opi_yr_timestamps(iso_offset: str, timestamps_per_day: list, uap_query_o
         logger.error(f"YR_SEASONS does not cover the whole Y-1 year {year}, timestamps not calculated")
         return []
 
-    uap_df = query_elk_uap(time_horizon='YR', run_time_offset=iso_offset,
+    uap_df = query_elk_uap(time_horizon='YR', uap_time=get_uap_time(run_time, 'YR', [datetime(year, 1, 1)]),
                            uap_query_offset=uap_query_offset or get_uap_offset_time(None, 'YR'))
     if uap_df is None:
         logger.error("No Y-1 UAP batch found, timestamps not calculated")
@@ -215,12 +237,12 @@ def get_opi_year(timestamps: list):
 
     return opi_year
 
-def get_opi_yr_year(iso_offset: str) -> int:
-    """Y-1 target year: YR_TARGET_YEAR when set, otherwise the year after the run time (now + RUN_TIME_OFFSET)."""
+def get_opi_yr_year(run_time: datetime) -> int:
+    """Y-1 target year: YR_TARGET_YEAR when set, otherwise the year after the run time."""
     opi_year = get_yr_config()['YR_TARGET_YEAR']
     if str(opi_year).strip():
         return int(opi_year)
-    return (datetime.now() + isodate.parse_duration(iso_offset)).year + 1
+    return run_time.year + 1
 
 
 def get_yr_season(timestamp: datetime) -> str | None:
@@ -251,12 +273,12 @@ def select_yr_models(models: List[dict], scenario_timestamp: str) -> List[dict]:
     return [model for model_time, model in in_season if model_time == nearest]
 
 
-def get_opi_period(iso_offset: str, time_horizon: str) -> tuple:
+def get_opi_period(run_time: datetime, time_horizon: str) -> tuple:
     """First and last day of the assessed period: next OPC week, next month or the Y-1 target year."""
     if time_horizon == 'YR':
-        year = get_opi_yr_year(iso_offset)
+        year = get_opi_yr_year(run_time)
         return pd.Timestamp(f'{year}-01-01'), pd.Timestamp(f'{year}-12-31')
-    days = get_opi_timestamps(iso_offset=iso_offset, timestamps_per_day=['00:00'], time_horizon=time_horizon)
+    days = get_opi_timestamps(run_time=run_time, timestamps_per_day=['00:00'], time_horizon=time_horizon)
 
     return min(days), max(days)
 

@@ -13,14 +13,14 @@ from config.opi import lf_parameters as opi_lf_parameters
 from opi.timeframes import select_yr_models
 from opi.outages import run_outage_crosscheck
 from opi.outages import get_relevant_outages, get_uap_outages
-from opi.network import get_system_balance, get_cross_border_flows, get_tie_line_halves
+from opi.network import get_system_balance, get_cross_border_flows, get_tie_line_halves, get_violation_areas
 import pypowsybl as pp
 import zipfile
 from opi.integrations import (get_all_minio_objects, query_data, download_models_from_minio,
                               get_lf_settings_manager, minio_service, YR_MODEL_BUCKET, YR_MODEL_FOLDER,
                               ELK_SERVER, ELK_UAP_INDEX, INPUT_BUCKET, INPUT_FOLDER, MODEL_EXPORT_BUCKET, MODEL_EXPORT_FOLDER)
 from opi.timeframes import get_opi_week_number, get_result_opi_year
-from opi.integrations import send_opi_results_to_elk
+from opi.integrations import send_opi_results_to_elk, send_to_rabbit, SAR_BUCKET, SAR_FOLDER, RMQ_EXCHANGE_SAR
 from opi.common import log_context
 from opi.region import (MERGE_TYPE, ASSESSED_AREAS, EXTERNAL_AREAS, AREA_TSO_NAMES, EXPORT_NAME_REPLACE,
                         normalize_area)
@@ -209,6 +209,10 @@ class OpiTask:
     reconnect_outages: bool
     export_models: bool
     inertia_enabled: bool
+    sar_to_rmq: bool
+    sar_to_storage: bool
+    sar_voltage_violations: bool
+    sar_loading_limit: float
     outage_corrections: dict
 
     @property
@@ -229,11 +233,11 @@ class RunInputs:
 
     @classmethod
     def load(cls, time_horizon: str, lf_settings_keys: list[str], use_local_inputs: bool, data_import_folder: str,
-             run_time_offset: str, uap_query_offset: str, inertia_enabled: bool) -> "RunInputs":
+             uap_time: datetime, uap_query_offset: str, inertia_enabled: bool) -> "RunInputs":
         lf_settings = {key: get_loadflow_settings(key, elk_server=ELK_SERVER) for key in lf_settings_keys}
         assessed_elements_df, contingencies_df = get_input_data(time_horizon, INPUT_BUCKET, data_import_folder,
                                                                 use_local_inputs=use_local_inputs)
-        uap_outages = get_uap_outages(time_horizon=time_horizon, run_time_offset=run_time_offset,
+        uap_outages = get_uap_outages(time_horizon=time_horizon, uap_time=uap_time,
                                       uap_query_offset=uap_query_offset, index=ELK_UAP_INDEX)
         inertia_ratings = None
         if inertia_enabled:
@@ -261,6 +265,7 @@ class OutagePlanIncompatibilityAssessment:
         self.areas: List[str] = []
         self.model_is_valid = None
         self.base_case_violations = None
+        self.pre_outage_violations = pd.DataFrame()
         self.outage_configuration_id = None
         self.outage_lf_status = None
         self.crosschecked_element_df = None
@@ -268,6 +273,8 @@ class OutagePlanIncompatibilityAssessment:
         self.model_outages = None
         self.outages_to_reconnect = None
         self.opi_results = None
+        self.run_id = None
+        self.exported_model_reference = None
 
     def run(self) -> None:
         """Runs the timestamp; raises when it failed, after the export and results it could still produce."""
@@ -312,6 +319,12 @@ class OutagePlanIncompatibilityAssessment:
                     raise RuntimeError(f"Sending results to ELK failed, timestamp {task.scenario_timestamp}")
 
             if not sa_diverged:
+                if (task.sar_to_rmq or task.sar_to_storage) and self.exported_model_reference:
+                    # A failed SAR profile is only logged, the timestamp still succeeds
+                    try:
+                        self.provide_sar()
+                    except Exception as error:
+                        logger.exception(f"SAR profile failed: {error!r}")
                 logger.info(f"{task.scenario_timestamp} OPI calculation finished")
 
         if self.model_is_valid is False:
@@ -518,6 +531,14 @@ class OutagePlanIncompatibilityAssessment:
         if not self.base_case_violations.empty:
             logger.warning(f"{len(self.base_case_violations)} base case CURRENT violation(s) before UAP outages in "
                            f"{self.model_meta['name']}: {self.base_case_violations['subject_id'].unique().tolist()}")
+            # Also published on their own (opi-pre-outage-violations), without the external areas
+            try:
+                pre_outage = self.base_case_violations.drop(columns=['contingency_id'], errors='ignore').assign(
+                    area=get_violation_areas(self.security_service.network, self.base_case_violations),
+                    value_percent=self.base_case_violations['value'] / self.base_case_violations['limit'] * 100)
+                self.pre_outage_violations = pre_outage[~pre_outage['area'].isin(EXTERNAL_AREAS)].reset_index(drop=True)
+            except Exception as error:
+                logger.error(f"Pre-outage violations not published: {error!r}")
         self.model_is_valid = True
         end_time = datetime.now(timezone.utc)
         logger.info(f"Validation took {(end_time - start_time).total_seconds()} s")
@@ -679,6 +700,7 @@ class OutagePlanIncompatibilityAssessment:
                                 "system-balance": system_balance,
                                 "branch-results": opi_result_branch,
                                 "violations": opi_result_violations,
+                                "pre-outage-violations": self.pre_outage_violations,
                                 "diverged-contingencies": opi_result_diverged_contingencies
                                 }
         self.security_service.network.set_working_variant('InitialState')
@@ -725,25 +747,89 @@ class OutagePlanIncompatibilityAssessment:
                 logger.warning(f"No version field in model name {model_name}, exported with the source version")
             model_buffer.name = f"{folder}/{self.task.time_horizon}/OPI_{model_name}_{uuid.uuid4()}.zip"
             minio_service.upload_object(file_path_or_file_object=model_buffer, bucket_name=bucket)
+            self.exported_model_reference = model_buffer.name
             logger.info(f"OPI model saved to MinIO: {bucket}/{model_buffer.name}")
         except Exception as error:
             logger.exception(f"OPI model export to MinIO failed: {error!r}")
         finally:
             network.set_working_variant('InitialState')
 
+    def provide_sar(self) -> None:
+        """SecurityAnalysisResult (NC) profile of the violations sent to opi-violations, to RabbitMQ and/or MinIO;
+        nothing without violations."""
+        from nc_data_exchange import profile_constructor
+        from nc_data_exchange.profiles.SecurityAnalysisResult import BaseCasePowerFlowResult, ContingencyPowerFlowResult
+
+        task = self.task
+        scenario_time = f"{task.timestamp.isoformat(timespec='seconds')}Z"
+        violations = self.opi_results['violations']
+        if not violations.empty:
+            violations = violations[violations['value_percent'] > task.sar_loading_limit]
+        # A tie line id is not an mRID: its violation goes to the half on the violated side
+        tie_lines = self.security_service.network.get_tie_lines()
+        results = []
+        for violation in violations.to_dict('records'):
+            subject_id = violation['subject_id']
+            if subject_id in tie_lines.index:
+                subject_id = tie_lines.at[subject_id, 'boundary_line2_id' if violation['side'] == 'TWO'
+                                          else 'boundary_line1_id']
+            contingency_id = violation['contingency_id'] if pd.notna(violation['contingency_id']) else ''
+            result = {"atTime": scenario_time, "isViolation": True, "value": violation['value_percent'],
+                      "valueA": violation['value'], "OperationalLimitValue": violation['limit'],
+                      "ACDCTerminal": subject_id.removeprefix('_'), "EquipmentName": violation.get('subject_name'),
+                      "Substation": violation.get('substation_name')}
+            try:
+                if contingency_id:
+                    results.append(ContingencyPowerFlowResult(**result, Contingency=contingency_id.removeprefix('_')))
+                else:
+                    results.append(BaseCasePowerFlowResult(**result))
+            except ValueError as error:
+                logger.warning(f"Violation of {violation['subject_id']} (contingency {contingency_id!r}) "
+                               f"left out of the SAR profile: {error}")
+        if task.sar_voltage_violations:
+            results += self.security_service.get_processed_bus_results_rcp(only_violations=True,
+                                                                            subject_id_instead_terminal=True)
+        if not results:
+            logger.info("No violations, SAR profile not provided")
+            return
+
+        profile = profile_constructor.Profile(profile_name='SecurityAnalysisResult')
+        profile.add_document_header(scenarioTime=scenario_time, publisher="38X-BALTIC-RSC-H",
+                                    version=str(task.task_version),
+                                    wasGeneratedBy=f"OPI-{task.time_horizon}-{self.run_id}-SAR")
+        for result in results:
+            result.atTime = scenario_time
+            profile.add_element(element=result)
+        sar = profile.get_profile_xml(fix_rdf_about=True, remove_rdf_datatype=True)
+        logger.info(f"SAR profile built: {len(results)} violations")
+
+        if task.sar_to_rmq:
+            headers = {"message-type": "SAR", "message-id": str(uuid.uuid4()),
+                       "sent-at": datetime.now(timezone.utc).isoformat(), "source-module": "opi",
+                       "time-horizon": task.time_horizon, "scenario-time": scenario_time,
+                       "version": task.task_version, "run-id": self.run_id,
+                       "content-reference": self.exported_model_reference,
+                       "loadflow-settings": self.lf_settings_key}
+            send_to_rabbit(payload=sar, exchange=RMQ_EXCHANGE_SAR, headers=headers)
+        if task.sar_to_storage:
+            sar_buffer = BytesIO(sar)
+            sar_buffer.name = (f"{SAR_FOLDER}/{task.time_horizon}/{task.timestamp:%Y%m%d}/SAR_{task.timestamp:%Y%m%dT%H%M}Z_"
+                               f"{task.time_horizon}_{task.task_version}_{uuid.uuid4()}.xml")
+            minio_service.upload_object(file_path_or_file_object=sar_buffer, bucket_name=SAR_BUCKET)
+            logger.info(f"SAR profile saved to MinIO: {SAR_BUCKET}/{sar_buffer.name}")
 
     def update_result_metadata(self):
 
         logger.info("Parsing finalized results")
 
-        run_id = str(uuid.uuid4())
+        self.run_id = str(uuid.uuid4())
         timestamp = self.task.timestamp
         result_list = []
         for name, result_df in self.opi_results.items():
             if not result_df.empty:
                 result_df['@scenario_timestamp'] = self.task.scenario_timestamp
                 result_df['@time_horizon'] = self.task.time_horizon
-                result_df['@run_id'] = run_id
+                result_df['@run_id'] = self.run_id
                 result_df['@version'] = self.task.task_version
                 result_df['loadflow_settings'] = self.lf_settings_key
                 result_df['week_day'] = timestamp.weekday()
