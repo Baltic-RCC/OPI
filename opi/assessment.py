@@ -319,7 +319,7 @@ class OutagePlanIncompatibilityAssessment:
                     raise RuntimeError(f"Sending results to ELK failed, timestamp {task.scenario_timestamp}")
 
             if not sa_diverged:
-                if task.sar_to_rmq or task.sar_to_storage:
+                if (task.sar_to_rmq or task.sar_to_storage) and self.exported_model_reference:
                     # A failed SAR profile is only logged, the timestamp still succeeds
                     try:
                         self.provide_sar()
@@ -803,10 +803,7 @@ class OutagePlanIncompatibilityAssessment:
         sar = profile.get_profile_xml(fix_rdf_about=True, remove_rdf_datatype=True)
         logger.info(f"SAR profile built: {len(results)} violations")
 
-        if task.sar_to_rmq and not self.exported_model_reference:
-            logger.error("SAR profile not sent to RabbitMQ: no exported OPI model to reference "
-                         "(EXPORT_MODELS_TO_MINIO off or the export failed)")
-        elif task.sar_to_rmq:
+        if task.sar_to_rmq:
             headers = {"message-type": "SAR", "message-id": str(uuid.uuid4()),
                        "sent-at": datetime.now(timezone.utc).isoformat(), "source-module": "opi",
                        "time-horizon": task.time_horizon, "scenario-time": scenario_time,
