@@ -1,10 +1,10 @@
 import logging
 import config
 from datetime import datetime
-from brcc_apis.elk_api import Elastic
+from opi.integrations.elastic import Elastic
 from opi.common import parse_app_properties
-from brcc_apis.minio_api import ObjectStorage
-from brcc_apis import settings_manager
+from opi.integrations.minio_api import ObjectStorage
+from opi.integrations import settings_manager
 
 logger = logging.getLogger(__name__)
 parse_app_properties(caller_globals=globals(), path=config.paths.integrations.elastic)
@@ -137,7 +137,7 @@ def send_opi_results_to_elk(results: dict, time_horizon: str, timestamp: str):
             logger.error("Not sending 'opi-system-balance' because other result indices failed")
             continue
         data = df.to_dict('records')
-        logging.getLogger('brcc_apis.elk_api').disabled = True
+        logging.getLogger('opi.integrations.elastic').disabled = True
         response = elastic_service.send_to_elastic_bulk(index=f"opi-{name}", json_message_list=data, server=ELK_SERVER, api_key=ELK_API_KEY)
         response_list.append(response)
         if response is False:
@@ -150,7 +150,7 @@ def send_opi_results_to_elk(results: dict, time_horizon: str, timestamp: str):
 
 def send_to_rabbit(payload: bytes, exchange: str, headers: dict) -> bool:
     """Publishes one message to a RabbitMQ exchange; a failure is logged and returns False."""
-    from brcc_apis import rabbit
+    from opi.integrations import rabbit
 
     client = None
     try:
