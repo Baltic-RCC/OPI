@@ -97,10 +97,7 @@ def get_network_elements_by_ids(network: pp.network.Network,
         single_type_df['type'] = type
         elements.append(single_type_df)
 
-    if elements:
-        elements = pd.concat(elements)
-
-    return elements
+    return pd.concat(elements) if elements else pd.DataFrame()
 
 
 def get_network_elements(network: pp.network.Network,
@@ -270,7 +267,7 @@ class SecurityAnalysis:
         for _, rowdata in missing_contingencies.iterrows():
             logger.warning(f"Missing element of {rowdata.type} contingency {rowdata['name']}: {rowdata.equipment}")
 
-        # Log and drop contingencies with disconnected elements
+        # Disconnected elements are left out of their contingencies, a contingency without elements in service is dropped
         pp_available_contingencies = elements[elements.index.isin(self.available_contingencies.explode('equipment')['equipment'])]
         _connected_columns = [col for col in pp_available_contingencies.columns if 'connected' in col]
         connected_mask = pp_available_contingencies[_connected_columns].eq(False).any(axis=1)
@@ -280,14 +277,16 @@ class SecurityAnalysis:
             connected = rowdata[rowdata.index.str.contains('connected')].dropna()
             logger.debug(f"Element {rowdata['name']} [mrid: {el_id}] out of service with terminals: {connected.to_dict()}")
 
-        has_disconnected = self.available_contingencies['equipment'].apply(
-            lambda eq: any(e in disconnected_ids for e in eq))
-        drop_mask = has_disconnected
+        in_service = self.available_contingencies['equipment'].apply(lambda eq: [e for e in eq if e not in disconnected_ids])
+        drop_mask = in_service.apply(len) == 0
+        reduced_mask = ~drop_mask & (in_service.apply(len) < self.available_contingencies['equipment'].apply(len))
 
         for _, row in self.available_contingencies[drop_mask].iterrows():
             logger.debug(f"Contingency {row['name']} [mrid: {row['mRID']}] not applied, "f"contains disconnected element(s): {[e for e in row.equipment if e in disconnected_ids]}")
+        for _, row in self.available_contingencies[reduced_mask].iterrows():
+            logger.info(f"Contingency {row['name']} [mrid: {row['mRID']}] applied without disconnected element(s): {[e for e in row.equipment if e in disconnected_ids]}")
 
-        self.available_contingencies = self.available_contingencies[~drop_mask]
+        self.available_contingencies = self.available_contingencies.assign(equipment=in_service)[~drop_mask]
 
         # Looking for assessed elements in network model
         self.available_assessed_elements = assessed_elements[assessed_elements.equipment.isin(elements.index)]
@@ -308,7 +307,7 @@ class SecurityAnalysis:
 
         # Updating loadflow parameter to automatic slack selection if defined area not in network model
         slack_country = self.lf_parameters.provider_parameters.get('slackBusCountryFilter', '')
-        if slack_country not in self.present_igms:
+        if slack_country and slack_country not in self.present_igms:
             self.lf_parameters.provider_parameters['slackBusCountryFilter'] = ''
             logger.warning(f"Defined slack country '{slack_country}' not exist in network model, defaulting to automatic selection")
 
@@ -344,7 +343,7 @@ class SecurityAnalysis:
         logger.info(f"Contingencies simulated: {len(post_res)}")
         _co_converged = len({k: v for k, v in post_res.items() if v.status.name == 'CONVERGED'})
         logger.info(f"Contingencies converged: {_co_converged}")
-        _co_diverged = {k: v for k, v in post_res.items() if v.status.name != 'CONVERGED'}
+        _co_diverged = {k: v for k, v in post_res.items() if v.status.name not in ('CONVERGED', 'NO_IMPACT')}
         for key, val in _co_diverged.items():
             _temp = self.available_contingencies.query(f"mRID == @key")
             logger.warning(f"Contingency diverged: {_temp['name'].unique().item()} [mrid: {key}] with status {val.status.name}")
@@ -390,7 +389,7 @@ class SecurityAnalysis:
 
         return limits
 
-    @property
+    @functools.cached_property
     def processed_limit_violations(self):
 
         # Reverting to single index dataframe
@@ -473,7 +472,7 @@ class SecurityAnalysis:
 
         return limit_violations
 
-    @property
+    @functools.cached_property
     def processed_branch_results(self):
         """Includes 3W transformer results as well"""
 
@@ -538,7 +537,7 @@ class SecurityAnalysis:
 
         return results
 
-    @property
+    @functools.cached_property
     def processed_bus_results(self):
         """Method to post-process bus results dataframe by including additional supporting data"""
 
@@ -646,22 +645,28 @@ class SecurityAnalysis:
     @performance_counter(units='seconds')
     def run_security_analysis(self):
 
-        # Solve load flow for network model
-        self.loadflow = self.solve_load_flow()
-        if self.loadflow[0].status.value:
-            logger.error(f"Terminating security analysis due to divergence in main island")
-            return "DIVERGED"
-        self.stdout_slack_buses()
+        # LF parameters are shared by all timestamps of a run: the slack country filter cleared for this model is restored
+        slack_country = self.lf_parameters.provider_parameters.get('slackBusCountryFilter')
+        try:
+            # Solve load flow for network model
+            self.loadflow = self.solve_load_flow()
+            if self.loadflow[0].status.value:
+                logger.error(f"Terminating security analysis due to divergence in main island")
+                return "DIVERGED"
+            self.stdout_slack_buses()
 
-        # Perform contingencies and assessed elements consistency check with network model
-        self.consistency_check()
+            # Perform contingencies and assessed elements consistency check with network model
+            self.consistency_check()
 
-        # Import contingencies and assessed elements to network model
-        self.set_contingencies_to_network()
-        self.set_assessed_elements_to_network()
+            # Import contingencies and assessed elements to network model
+            self.set_contingencies_to_network()
+            self.set_assessed_elements_to_network()
 
-        # Running built-in pypowsybl security analysis (N-1 calculation)
-        self.pp_security_analysis()
+            # Running built-in pypowsybl security analysis (N-1 calculation)
+            self.pp_security_analysis()
+        finally:
+            if slack_country:
+                self.lf_parameters.provider_parameters['slackBusCountryFilter'] = slack_country
 
         # Log identified violations counts
         violations = self.processed_limit_violations

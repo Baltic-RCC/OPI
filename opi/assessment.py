@@ -227,6 +227,8 @@ class RunInputs:
     lf_settings: dict[str, tuple[pp.loadflow.Parameters, pp.security.Parameters]]
     assessed_elements_df: pd.DataFrame
     contingencies_df: pd.DataFrame
+    assessed_elements: List[AssessedElement]
+    contingencies: List[Contingency]
     uap_outages: pd.DataFrame
     # None when inertia is off or the ratings could not be loaded
     inertia_ratings: pd.DataFrame | None
@@ -237,6 +239,8 @@ class RunInputs:
         lf_settings = {key: get_loadflow_settings(key, elk_server=ELK_SERVER) for key in lf_settings_keys}
         assessed_elements_df, contingencies_df = get_input_data(time_horizon, INPUT_BUCKET, data_import_folder,
                                                                 use_local_inputs=use_local_inputs)
+        assessed_elements = assessed_elements_from_dataframe(data=assessed_elements_df)
+        contingencies = contingencies_from_dataframe(data=contingencies_df)
         uap_outages = get_uap_outages(time_horizon=time_horizon, uap_time=uap_time,
                                       uap_query_offset=uap_query_offset, index=ELK_UAP_INDEX)
         inertia_ratings = None
@@ -245,7 +249,8 @@ class RunInputs:
                 inertia_ratings = get_inertia_ratings(INPUT_BUCKET, use_local_inputs=use_local_inputs)
             except Exception as error:
                 logger.error(f"Inertia ratings loading failed, inertia not calculated: {error}")
-        return cls(lf_settings, assessed_elements_df, contingencies_df, uap_outages, inertia_ratings)
+        return cls(lf_settings, assessed_elements_df, contingencies_df, assessed_elements, contingencies, uap_outages,
+                   inertia_ratings)
 
 
 class OutagePlanIncompatibilityAssessment:
@@ -255,8 +260,6 @@ class OutagePlanIncompatibilityAssessment:
         self.task = task
         self.inputs = inputs
 
-        self.assessed_elements: List[AssessedElement] = []
-        self.contingencies: List[Contingency] = []
         self.model_meta = None
         self.model_data = None
         self.pp_network = None
@@ -290,9 +293,6 @@ class OutagePlanIncompatibilityAssessment:
         })
 
         logger.info("Starting new OPI task")
-        # Built per timestamp: loadflow_engine gets its own objects
-        self.assessed_elements = assessed_elements_from_dataframe(data=self.inputs.assessed_elements_df)
-        self.contingencies = contingencies_from_dataframe(data=self.inputs.contingencies_df)
         self.get_opi_model()
         self.load_model_data()
         if task.validate_models:
@@ -474,12 +474,12 @@ class OutagePlanIncompatibilityAssessment:
     def set_security_service(self, lf_settings_key: str) -> None:
         """Security analysis of the model with the given LF settings."""
         lf_parameters, sa_parameters = self.inputs.lf_settings[lf_settings_key]
-        self.security_service = SecurityAnalysis(network=self.pp_network, contingencies=self.contingencies,
-                                                 assessed_elements=self.assessed_elements,
+        self.security_service = SecurityAnalysis(network=self.pp_network, contingencies=self.inputs.contingencies,
+                                                 assessed_elements=self.inputs.assessed_elements,
                                                  lf_parameters=lf_parameters, sa_parameters=sa_parameters,
                                                  debug=False)
         self.areas = [normalize_area(x) for x in self.security_service.network.get_areas()['name'].to_list()]
-        # Kept on the service as before, loadflow_engine may read it
+        # Areas the security analysis checks the slack country filter against
         self.security_service.present_igms = self.areas
         self.lf_settings_key = lf_settings_key
 
@@ -551,7 +551,7 @@ class OutagePlanIncompatibilityAssessment:
 
         self.crosschecked_element_df = run_outage_crosscheck(self.security_service.network,
                                                              self.inputs.assessed_elements_df,
-                                                             self.contingencies,
+                                                             self.inputs.contingencies,
                                                              set_timestamp=self.task.scenario_timestamp,
                                                              outages=self.inputs.uap_outages)
 
@@ -661,9 +661,7 @@ class OutagePlanIncompatibilityAssessment:
             logger.warning(f"Model with outages applied does not solve ({self.outage_lf_status}), "
                            f"border flows and system balance may show pre-outage values")
         elif lf_settings_key != self.lf_settings_key:
-            # New security analysis with the settings that solved the model, loadflow_engine gets its own objects
-            self.assessed_elements = assessed_elements_from_dataframe(data=self.inputs.assessed_elements_df)
-            self.contingencies = contingencies_from_dataframe(data=self.inputs.contingencies_df)
+            # New security analysis with the settings that solved the model
             self.set_security_service(lf_settings_key)
 
         # Run security assessment scenario

@@ -208,24 +208,25 @@ def get_outage_grid_id(relevant_outages_df: pd.DataFrame, element_df: pd.DataFra
 
 
 def get_known_network_elements(network: pp.network, ids: List[str]) -> pd.DataFrame:
-    """Network elements for ids. The lookup raises on an id missing from the model, so after a failure the ids
-    are looked up one by one and missing ones skipped; fails only when no id can be looked up."""
+    """Network elements for ids. The lookup skips ids missing from the model with a warning; after any other failure
+    the ids are looked up one by one and failing ones skipped. Fails when no id is found."""
     try:
-        return get_network_elements_by_ids(network, ids)
+        elements = get_network_elements_by_ids(network, ids)
     except Exception as error:
         logger.debug(f"Network element lookup failed ({error}), looking up ids one by one")
-
-    found, missing = [], []
-    for element_id in ids:
-        try:
-            found.append(get_network_elements_by_ids(network, [element_id]))
-        except Exception:
-            missing.append(element_id)
-    if not found:
+        found, missing = [], []
+        for element_id in ids:
+            try:
+                found.append(get_network_elements_by_ids(network, [element_id]))
+            except Exception:
+                missing.append(element_id)
+        if missing:
+            logger.error(f"{len(missing)} id(s) not found in the model, skipped: {missing}")
+        elements = pd.concat(found) if found else pd.DataFrame()
+    if elements.empty:
         raise RuntimeError(f"Network element lookup failed for all {len(ids)} id(s)")
-    logger.error(f"{len(missing)} id(s) not found in the model, skipped: {missing}")
 
-    return pd.concat(found)
+    return elements
 
 
 def outage_assessment(network: pp.network,
