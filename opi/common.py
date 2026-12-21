@@ -104,6 +104,7 @@ def setup_logging(level: int = logging.INFO) -> None:
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(logging.Formatter(fmt=LOG_FORMAT, datefmt=DATE_FORMAT))
     logging.basicConfig(level=level, handlers=[handler], force=True)
+    logging.getLogger("pika").setLevel(logging.WARNING)
 
 
 def add_elk_handler(elk_server: str, elk_api_key: str, index: str = "opi-logs") -> None:
