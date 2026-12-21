@@ -77,7 +77,7 @@ class ObjectStorage:
         for attempt in range(1, 4):
             response = None
             try:
-                response = requests.post(f"https://{self.server}", params=params, verify=False, timeout=30)
+                response = requests.post(f"https://{self.server}", data=params, verify=False, timeout=30)
                 logger.debug(f"MinIO auth response received, attempt {attempt}, HTTP status={response.status_code}")
 
                 root = ElementTree.fromstring(response.content)
