@@ -232,11 +232,11 @@ def main() -> None:
                                  '@time_horizon', '@version', 'week_day', 'opi_week', 'opi_month', 'opi_year'])
                 else:
                     elk_df.drop(columns=list(ignore_columns3), errors='ignore', inplace=True)
-                    elk_df = elk_df[elk_df['limit_type'] == "CURRENT"]
+                    elk_df = elk_df[(elk_df['limit_type'] == "CURRENT") & ~elk_df['area'].isin(EXTERNAL_AREAS)]
                     # Keep only values that are considered over OPI violation deadbands
                     elk_df = elk_df[
                         (
-                                (elk_df['subject_type'] == "LINE") &
+                                (elk_df['subject_type'].isin(["LINE", "TIE_LINE"])) &
                                 (elk_df['value_percent'] >= LINE_REPORT_THRESHOLD)
                         ) |
                         (

@@ -677,9 +677,12 @@ class OutagePlanIncompatibilityAssessment:
             opi_result_violations = self.security_service.processed_limit_violations
             opi_result_violations = opi_result_violations[opi_result_violations['limit_type'] == 'CURRENT']
             if self.base_case_violations is not None and 'subject_id' in opi_result_violations.columns:
-                # Elements already violated in the base case before the outages were applied
+                # Elements already violated in the base case before the outages were applied; a tie line ('half1 + half2')
+                # is reported on the half of its violated side, as in the N-1 violations
+                halves = self.base_case_violations['subject_id'].astype(str).str.split(' + ', regex=False)
+                pre_outage_ids = halves.str[-1].where(self.base_case_violations['side'] == 'TWO', halves.str[0])
                 opi_result_violations = opi_result_violations.assign(
-                    pre_outage_violation=opi_result_violations['subject_id'].isin(self.base_case_violations['subject_id']))
+                    pre_outage_violation=opi_result_violations['subject_id'].isin(pre_outage_ids))
             opi_result_diverged_contingencies = pd.DataFrame(
                 [{"mrid": key, "status": value.status} for key, value in self.security_service.results.post_contingency_results.items() if
                  value.status.name not in ('CONVERGED', 'NO_IMPACT')])
