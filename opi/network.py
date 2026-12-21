@@ -6,7 +6,7 @@ import pypowsybl as pp
 from zipfile import ZipFile, ZIP_DEFLATED
 from xml.etree import ElementTree
 from pypowsybl.network import ElementType
-from loadflow_engine.helper import get_network_elements
+from opi.loadflow_engine import get_network_elements
 from numpy import sign, isnan
 from opi.region import ASSESSED_AREAS, AREA_ALIASES
 

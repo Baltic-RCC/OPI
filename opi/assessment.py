@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from datetime import timezone
 from opi.network import load_network
-from loadflow_engine.security_analysis import SecurityAnalysis
+from opi.loadflow_engine import SecurityAnalysis
 from config.opi import lf_parameters as opi_lf_parameters
 from opi.timeframes import select_yr_models
 from opi.outages import run_outage_crosscheck

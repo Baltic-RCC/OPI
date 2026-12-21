@@ -5,7 +5,7 @@ import isodate
 import logging
 from pathlib import Path
 from typing import Optional, List
-from loadflow_engine.helper import get_network_elements_by_ids
+from opi.loadflow_engine import get_network_elements_by_ids
 from opi.integrations import get_docs_by_query, ELK_UAP_INDEX
 from opi.region import EXTERNAL_AREAS, UAP_EXCLUDED_EICS, UAP_EXCLUDED_NAMES
 
