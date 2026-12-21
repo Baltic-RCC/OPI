@@ -6,6 +6,7 @@ ENV LANG=C.UTF-8 \
     PYTHONFAULTHANDLER=1 \
     PYTHONUNBUFFERED=1 \
     PIP_INDEX_URL=https://artifactory.elering.sise:443/artifactory/api/pypi/rcc-pypi/simple \
+    UV_DEFAULT_INDEX=https://artifactory.elering.sise:443/artifactory/api/pypi/rcc-pypi/simple \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
