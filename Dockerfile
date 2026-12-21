@@ -26,7 +26,7 @@ RUN pip install uv==0.13.13
 
 COPY uv.lock pyproject.toml ./
 RUN uv export --frozen --no-dev --no-emit-project -o pylock.toml \
-    && uv pip sync pylock.toml --system \
+    && uv pip sync pylock.toml --system --no-config \
     && uv cache clean
 
 COPY opi/ ./opi/
