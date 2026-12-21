@@ -593,7 +593,7 @@ class SecurityAnalysis:
 
         subject_id_instead_terminal - return voltage level id instead of CGMES ACDCTerminal id
         """
-        from nc_data_exchange.profiles import SecurityAnalysisResult
+        from opi.nc_data_exchange import BaseCasePowerFlowResult, ContingencyPowerFlowResult
 
         bus_results_rcp = []
 
@@ -617,9 +617,9 @@ class SecurityAnalysis:
             # Check whether it is for base case or contingency case
             contingency_id = data['contingency_id']
             if pd.notna(contingency_id) and contingency_id:
-                ReferencedPowerFlowResult = SecurityAnalysisResult.ContingencyPowerFlowResult
+                ReferencedPowerFlowResult = ContingencyPowerFlowResult
             else:
-                ReferencedPowerFlowResult = SecurityAnalysisResult.BaseCasePowerFlowResult
+                ReferencedPowerFlowResult = BaseCasePowerFlowResult
 
             # Processing bus results
             power_flow_result = ReferencedPowerFlowResult(

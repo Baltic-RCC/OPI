@@ -758,8 +758,7 @@ class OutagePlanIncompatibilityAssessment:
     def provide_sar(self) -> None:
         """SecurityAnalysisResult (NC) profile of the violations sent to opi-violations, to RabbitMQ and/or MinIO;
         nothing without violations."""
-        from nc_data_exchange import profile_constructor
-        from nc_data_exchange.profiles.SecurityAnalysisResult import BaseCasePowerFlowResult, ContingencyPowerFlowResult
+        from opi.nc_data_exchange import Profile, BaseCasePowerFlowResult, ContingencyPowerFlowResult
 
         task = self.task
         scenario_time = f"{task.timestamp.isoformat(timespec='seconds')}Z"
@@ -794,7 +793,7 @@ class OutagePlanIncompatibilityAssessment:
             logger.info("No violations, SAR profile not provided")
             return
 
-        profile = profile_constructor.Profile(profile_name='SecurityAnalysisResult')
+        profile = Profile(profile_name='SecurityAnalysisResult')
         profile.add_document_header(scenarioTime=scenario_time, publisher="38X-BALTIC-RSC-H",
                                     version=str(task.task_version),
                                     wasGeneratedBy=f"OPI-{task.time_horizon}-{self.run_id}-SAR")
