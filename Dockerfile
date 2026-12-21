@@ -25,8 +25,8 @@ WORKDIR /app
 RUN pip install uv==0.13.13
 
 COPY uv.lock pyproject.toml ./
-RUN uv export --frozen --no-dev --no-emit-project -o pylock.toml \
-    && uv pip sync pylock.toml --system --no-config \
+RUN uv export --frozen --no-dev --no-emit-project --format requirements-txt -o requirements.txt \
+    && uv pip sync requirements.txt --system --no-config \
     && uv cache clean
 
 COPY opi/ ./opi/
