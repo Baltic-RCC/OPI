@@ -189,7 +189,8 @@ def get_outage_grid_id(relevant_outages_df: pd.DataFrame, element_df: pd.DataFra
 
         # Return IDs
         grid_id_series = merged_df.loc[merged_df['_merge'] == 'both', 'grid_element_id'].dropna()
-        # Make sure mrid starts with '_'
+        # Make sure mrid starts with '_'; replace() leaves an all-empty mrid column as float
+        merged_df['mrid'] = merged_df['mrid'].astype(object)
         mask = (merged_df['mrid'].notna() &
                 (merged_df['mrid'] != "") &
                 ~merged_df['mrid'].astype(str).str.startswith("_").astype(bool))
@@ -370,6 +371,35 @@ def get_uap_outages(time_horizon: str, uap_time: datetime.datetime, uap_query_of
         raise ValueError(f"UAP batch in '{index}' has no {missing} field(s)")
 
     return response[response['asset_type'] != 'PROD'].reset_index(drop=True)
+
+
+def read_uap_file(path: str) -> pd.DataFrame:
+    """UAP batch of a local run from the OPC tool xlsx export (header on row 4): cancelled rows dropped, the area from
+    the CASE_ID start (area code, or TP_ and area code), times as given in the file; OUT and SSS rows without PROD."""
+    data = pd.read_excel(path, skiprows=3, dtype=str).dropna(how='all')
+    columns = {'CASE-TYPE': 'outage_type', 'ELEMENT-TYPE': 'asset_type', 'LONG-NAME': 'name',
+               'ELEMENT-ID-EIC': 'eic', 'ELEMENT-ID-MRID': 'mrid'}
+    missing = [column for column in ['STATUS', 'CASE_ID', 'DATE-FROM', 'TIME-FROM', 'DATE-TO', 'TIME-TO', *columns]
+               if column not in data.columns]
+    if missing:
+        raise ValueError(f"UAP file {path} has no {missing} column(s)")
+    data = data[data['STATUS'] != 'CAN']
+    outages = data[list(columns)].rename(columns=columns)
+    outages['start_date'] = pd.to_datetime(data['DATE-FROM'].str.strip() + ' ' + data['TIME-FROM'].str.strip(),
+                                           format='%d.%m.%Y %H:%M')
+    outages['end_date'] = pd.to_datetime(data['DATE-TO'].str.strip() + ' ' + data['TIME-TO'].str.strip(),
+                                         format='%d.%m.%Y %H:%M')
+    outages['Area'] = data['CASE_ID'].str.extract(r'^(?:TP_)?([A-Z]{2})', expand=False)
+    no_area = data.loc[outages['Area'].isna(), 'CASE_ID'].tolist()
+    if no_area:
+        logger.warning(f"{len(no_area)} UAP row(s) without an area code at the start of CASE_ID: {no_area}")
+    no_dates = outages.loc[outages['start_date'].isna() | outages['end_date'].isna(), 'name'].tolist()
+    if no_dates:
+        logger.warning(f"{len(no_dates)} UAP row(s) without start or end time, never applied: {no_dates}")
+    outages = outages[outages['outage_type'].isin(['OUT', 'SSS']) & (outages['asset_type'] != 'PROD')]
+    logger.info(f"UAP file {path}: {len(outages)} OUT/SSS outage(s) without PROD")
+
+    return outages.reset_index(drop=True)
 
 
 def set_outage_corrections(outage_enable, outage_disable):

@@ -3,3 +3,9 @@
 containers.txt
 .DS_Store
 __pycache__/
+inputs/*/models/*
+!inputs/*/models/.gitkeep
+inputs/*/uap/*
+!inputs/*/uap/.gitkeep
+results/*
+!results/.gitkeep

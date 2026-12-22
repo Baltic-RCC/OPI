@@ -108,7 +108,10 @@ def setup_logging(level: int = logging.INFO) -> None:
 
 
 def add_elk_handler(elk_server: str, elk_api_key: str, index: str = "opi-logs") -> None:
-    """Send root logs to ELK if the server is reachable."""
+    """Send root logs to ELK if the server is set and reachable."""
+    if not elk_server:
+        logging.getLogger(__name__).info(f"ELK not configured, logs not sent to '{index}'")
+        return
     from opi.integrations.elastic import ElkLoggingHandler
     elk_handler = ElkLoggingHandler(elk_server=elk_server, index=index, api_key=elk_api_key)
     if elk_handler.connected:

@@ -12,15 +12,16 @@ from opi.loadflow_engine import SecurityAnalysis
 from config.opi import lf_parameters as opi_lf_parameters
 from opi.timeframes import select_yr_models
 from opi.outages import run_outage_crosscheck
-from opi.outages import get_relevant_outages, get_uap_outages
+from opi.outages import get_relevant_outages, get_uap_outages, read_uap_file
 from opi.network import get_system_balance, get_cross_border_flows, get_tie_line_halves, get_violation_areas
 import pypowsybl as pp
 import zipfile
 from opi.integrations import (get_all_minio_objects, query_data, download_models_from_minio,
-                              get_lf_settings_manager, minio_service, YR_MODEL_BUCKET, YR_MODEL_FOLDER,
+                              get_lf_settings_manager, get_minio_service, YR_MODEL_BUCKET, YR_MODEL_FOLDER,
                               ELK_SERVER, ELK_UAP_INDEX, INPUT_BUCKET, INPUT_FOLDER, MODEL_EXPORT_BUCKET, MODEL_EXPORT_FOLDER)
 from opi.timeframes import get_opi_week_number, get_result_opi_year
 from opi.integrations import send_opi_results_to_elk, send_to_rabbit, SAR_BUCKET, SAR_FOLDER, RMQ_EXCHANGE_SAR
+from opi.integrations import save_to_dir, get_local_models
 from opi.common import log_context
 from opi.region import (MERGE_TYPE, ASSESSED_AREAS, EXTERNAL_AREAS, AREA_TSO_NAMES, EXPORT_NAME_REPLACE,
                         normalize_area)
@@ -139,15 +140,20 @@ def contingencies_from_dataframe(data: str | pd.DataFrame) -> List[Contingency]:
 
 
 def get_loadflow_settings(lf_parameters_key: str, elk_server: str) -> tuple[pp.loadflow.Parameters, pp.security.Parameters]:
-    """LF parameters from the ELK settings manager, the repository set of the same name as fallback, and SA parameters."""
-    try:
-        lf_settings_manager = get_lf_settings_manager(elk_server, lf_parameters_key)
-        lf_parameters = lf_settings_manager.build_pypowsybl_parameters()
-        logger.info(f"LF settings loaded from Elasticsearch settings manager: {lf_parameters_key}")
-    except Exception as error:
-        logger.error(f"LF settings retrieving from Elasticsearch failed: {error}")
-        logger.info(f"Using LF settings defined in repository: {lf_parameters_key}")
+    """LF parameters from the ELK settings manager, the repository set of the same name as fallback or without ELK,
+    and SA parameters."""
+    if not elk_server:
+        logger.info(f"ELK not configured, using LF settings defined in repository: {lf_parameters_key}")
         lf_parameters = getattr(opi_lf_parameters, lf_parameters_key)
+    else:
+        try:
+            lf_settings_manager = get_lf_settings_manager(elk_server, lf_parameters_key)
+            lf_parameters = lf_settings_manager.build_pypowsybl_parameters()
+            logger.info(f"LF settings loaded from Elasticsearch settings manager: {lf_parameters_key}")
+        except Exception as error:
+            logger.error(f"LF settings retrieving from Elasticsearch failed: {error}")
+            logger.info(f"Using LF settings defined in repository: {lf_parameters_key}")
+            lf_parameters = getattr(opi_lf_parameters, lf_parameters_key)
 
     sa_parameters = pp.security.Parameters(load_flow_parameters=lf_parameters,
                                            provider_parameters=opi_lf_parameters.SA_PROVIDER)
@@ -178,9 +184,9 @@ def get_input_data(time_horizon: str, minio_bucket: str, data_import_folder: str
         contingency_df = pd.read_excel(contingencies_path)
     else:
         assessed_element_df = pd.read_excel(
-            BytesIO(minio_service.download_object(minio_bucket, f'{data_import_folder}/assessed_element_list.xlsx')))
+            BytesIO(get_minio_service().download_object(minio_bucket, f'{data_import_folder}/assessed_element_list.xlsx')))
         contingency_df = pd.read_excel(
-            BytesIO(minio_service.download_object(minio_bucket, f'{data_import_folder}/contingency_list.xlsx')))
+            BytesIO(get_minio_service().download_object(minio_bucket, f'{data_import_folder}/contingency_list.xlsx')))
 
     return assessed_element_df, contingency_df
 
@@ -190,7 +196,7 @@ def get_inertia_ratings(minio_bucket: str, use_local_inputs: bool = True) -> pd.
     if use_local_inputs:
         source = Path(__file__).resolve().parent.parent / "inputs" / "general" / "inertia_ratings.xlsx"
     else:
-        source = BytesIO(minio_service.download_object(minio_bucket, f"{INPUT_FOLDER}/general/inertia_ratings.xlsx"))
+        source = BytesIO(get_minio_service().download_object(minio_bucket, f"{INPUT_FOLDER}/general/inertia_ratings.xlsx"))
 
     return pd.concat(pd.read_excel(source, sheet_name=None).values(), ignore_index=True)
 
@@ -203,8 +209,10 @@ class OpiTask:
     opi_year: str
     task_version: int
     model_version: str
+    model_dir: str
     validate_models: bool
     send_to_elk: bool
+    output_dir: str
     import_minio_models: bool
     reconnect_outages: bool
     export_models: bool
@@ -235,14 +243,17 @@ class RunInputs:
 
     @classmethod
     def load(cls, time_horizon: str, lf_settings_keys: list[str], use_local_inputs: bool, data_import_folder: str,
-             uap_time: datetime, uap_query_offset: str, inertia_enabled: bool) -> "RunInputs":
+             uap_time: datetime, uap_query_offset: str, inertia_enabled: bool, uap_file: str = "") -> "RunInputs":
         lf_settings = {key: get_loadflow_settings(key, elk_server=ELK_SERVER) for key in lf_settings_keys}
         assessed_elements_df, contingencies_df = get_input_data(time_horizon, INPUT_BUCKET, data_import_folder,
                                                                 use_local_inputs=use_local_inputs)
         assessed_elements = assessed_elements_from_dataframe(data=assessed_elements_df)
         contingencies = contingencies_from_dataframe(data=contingencies_df)
-        uap_outages = get_uap_outages(time_horizon=time_horizon, uap_time=uap_time,
-                                      uap_query_offset=uap_query_offset, index=ELK_UAP_INDEX)
+        if uap_file:
+            uap_outages = read_uap_file(uap_file)
+        else:
+            uap_outages = get_uap_outages(time_horizon=time_horizon, uap_time=uap_time,
+                                          uap_query_offset=uap_query_offset, index=ELK_UAP_INDEX)
         inertia_ratings = None
         if inertia_enabled:
             try:
@@ -313,6 +324,8 @@ class OutagePlanIncompatibilityAssessment:
                 logger.error(f"Inertia calculation failed: {error}")
         if self.opi_results:
             self.update_result_metadata()
+            if task.output_dir:
+                self.save_results_to_dir(task.output_dir)
 
             if task.send_to_elk is True:
                 if not self.send_results_to_elk():
@@ -405,8 +418,24 @@ class OutagePlanIncompatibilityAssessment:
     def get_opi_model(self):
         logger.info("Retrieving model")
 
+        # Local model folder: model by the scenario time in its file name, Y-1 the one of the timestamp's season
+        if self.task.model_dir:
+            models = get_local_models(self.task.model_dir)
+            if self.task.time_horizon == 'YR':
+                matches = select_yr_models(models, self.task.scenario_timestamp)
+            else:
+                matches = [item for item in models if item['@scenario_timestamp'] == self.task.timestamp]
+            if not matches:
+                raise ValueError(f"Model for {self.task.scenario_timestamp} not found in {self.task.model_dir}")
+            model = max(matches, key=lambda item: item['last_modified'])
+            if len(matches) > 1:
+                logger.warning(f"{len(matches)} models for {model['@scenario_timestamp']} in {self.task.model_dir}, "
+                               f"using latest modified: {model['name']}")
+            model_data = [model['path'].read_bytes()]
+            logger.info(f"Model retrieved: {model['path']}")
+
         # Y-1 fallback: model of the timestamp's season from the MinIO folder
-        if self.task.import_minio_models and self.task.time_horizon == 'YR':
+        elif self.task.import_minio_models and self.task.time_horizon == 'YR':
             bucket, folder = YR_MODEL_BUCKET, f'{YR_MODEL_FOLDER}/{self.task.opi_year}/'
             matches = select_yr_models(get_all_minio_objects(bucket=bucket, folder=folder), self.task.scenario_timestamp)
             if not matches:
@@ -708,7 +737,8 @@ class OutagePlanIncompatibilityAssessment:
         logger.info(f"OPI calculation completed")
 
     def export_model_to_minio(self, bucket: str, folder: str) -> None:
-        """Save OPI outage variant to MinIO: original EQ, TP and boundary files with updated SSH per TSO and SV."""
+        """Save OPI outage variant to MinIO, or to output_dir in a local run: original EQ, TP and boundary files with
+        updated SSH per TSO and SV."""
         network = self.security_service.network
         try:
             network.set_working_variant(self.outage_configuration_id)
@@ -727,12 +757,16 @@ class OutagePlanIncompatibilityAssessment:
                         model_zip.writestr(name, original.read(name))
                 for name in exported.namelist():
                     if "_SSH" in name:
-                        original_part = f"-{AREA_TSO_NAMES[name.split('_')[-2]]}_SSH_"
+                        original_part = rf"[-_]{re.escape(AREA_TSO_NAMES[name.split('_')[-2]])}_SSH_"
                     else:
                         original_part = "_SV_"
-                    new_name = next(n for n in original.namelist() if original_part in n)
+                    new_name = next(n for n in original.namelist() if re.search(original_part, n))
                     for old, new in EXPORT_NAME_REPLACE.items():
                         new_name = new_name.replace(old, new)
+                    # Source profile stored as plain XML: no zip per profile
+                    if not new_name.endswith(".zip"):
+                        model_zip.writestr(new_name, exported.read(name))
+                        continue
                     profile_buffer = BytesIO()
                     with zipfile.ZipFile(profile_buffer, "w", zipfile.ZIP_DEFLATED) as profile_zip:
                         profile_zip.writestr(new_name.replace(".zip", ".xml"), exported.read(name))
@@ -747,11 +781,14 @@ class OutagePlanIncompatibilityAssessment:
             if not replaced:
                 logger.warning(f"No version field in model name {model_name}, exported with the source version")
             model_buffer.name = f"{folder}/{self.task.time_horizon}/OPI_{model_name}_{uuid.uuid4()}.zip"
-            minio_service.upload_object(file_path_or_file_object=model_buffer, bucket_name=bucket)
-            self.exported_model_reference = model_buffer.name
-            logger.info(f"OPI model saved to MinIO: {bucket}/{model_buffer.name}")
+            if self.task.output_dir:
+                logger.info(f"OPI model saved to {save_to_dir(model_buffer, self.task.output_dir)}")
+            else:
+                get_minio_service().upload_object(file_path_or_file_object=model_buffer, bucket_name=bucket)
+                self.exported_model_reference = model_buffer.name
+                logger.info(f"OPI model saved to MinIO: {bucket}/{model_buffer.name}")
         except Exception as error:
-            logger.exception(f"OPI model export to MinIO failed: {error!r}")
+            logger.exception(f"OPI model export failed: {error!r}")
         finally:
             network.set_working_variant('InitialState')
 
@@ -815,7 +852,7 @@ class OutagePlanIncompatibilityAssessment:
             sar_buffer = BytesIO(sar)
             sar_buffer.name = (f"{SAR_FOLDER}/{task.time_horizon}/{task.timestamp:%Y%m%d}/SAR_{task.timestamp:%Y%m%dT%H%M}Z_"
                                f"{task.time_horizon}_{task.task_version}_{uuid.uuid4()}.xml")
-            minio_service.upload_object(file_path_or_file_object=sar_buffer, bucket_name=SAR_BUCKET)
+            get_minio_service().upload_object(file_path_or_file_object=sar_buffer, bucket_name=SAR_BUCKET)
             logger.info(f"SAR profile saved to MinIO: {SAR_BUCKET}/{sar_buffer.name}")
 
     def update_result_metadata(self):
@@ -838,6 +875,16 @@ class OutagePlanIncompatibilityAssessment:
                 result_df['opi_month'] = str(timestamp.month)
                 result_df['opi_year'] = get_result_opi_year(timestamp, self.task.time_horizon, self.task.opi_year)
 
+
+    def save_results_to_dir(self, output_dir: str) -> None:
+        """Result tables of the timestamp as CSV, one file per opi-* index, next to the report in output_dir."""
+        folder = Path(output_dir) / f"{self.task.timestamp:%Y%m%dT%H%M}Z_v{self.task.task_version}"
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, result_df in self.opi_results.items():
+            if not result_df.empty:
+                # BOM so that Excel reads the UTF-8 names
+                result_df.to_csv(folder / f"{name}.csv", index=False, encoding="utf-8-sig")
+        logger.info(f"Results saved to {folder}")
 
     def send_results_to_elk(self):
 
