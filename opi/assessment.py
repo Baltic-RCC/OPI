@@ -346,7 +346,7 @@ class OutagePlanIncompatibilityAssessment:
             raise RuntimeError(f"Security analysis diverged, no OPI results for timestamp {task.scenario_timestamp}")
 
     def calculate_inertia(self) -> None:
-        """Kinetic energy (Ek, MWs) of rated units per area: total fleet, scheduled in model, missing due to UAP outages."""
+        """Kinetic energy (Ek, MWs) of rated units by state with the outages applied, per unit and summed per area."""
         ratings = self.inputs.inertia_ratings
 
         units = pd.DataFrame({
@@ -360,11 +360,29 @@ class OutagePlanIncompatibilityAssessment:
         if unparsed:
             logger.warning(f"Ek not numeric for {unparsed}, counted as 0")
 
+        # On a main island bus with the outages applied; at 0 MW only synchronous condensers are online
+        network = self.pp_network
+        network.set_working_variant(self.outage_configuration_id)
+        buses = network.get_buses()
+        generators = network.get_generators(attributes=["bus_id", "target_p", "CGMES.synchronousMachineType"])
+        network.set_working_variant('InitialState')
+        online = (generators["bus_id"].isin(buses.index[buses["connected_component"] == 0])
+                  & (generators["target_p"].ne(0) | generators["CGMES.synchronousMachineType"].eq("condenser")))
+
         # Ids are compared without the leading underscore on all sides
-        connected = self.pp_network.get_generators()["connected"]
-        connected.index = connected.index.str.lstrip("_")
+        online.index = online.index.str.lstrip("_")
         unit_ids = units["mrid"].str.lstrip("_")
-        units["model_status"] = unit_ids.map(connected).map({True: "connected", False: "offline"}).fillna("not_in_model")
+        units["state"] = unit_ids.map(online).map({True: "online", False: "offline"}).fillna("not_in_model")
+        # Same outages as in the N-1, manual corrections included
+        units.loc[unit_ids.isin(self.confirmed_outages["equipment"].str.lstrip("_")), "state"] = "outage"
+
+        # One state per unit: the states of an area add up to its ratings
+        states = ["online", "offline", "outage", "not_in_model"]
+        areas = (units.groupby(["area", "state"])["ek_mws"].sum().unstack(fill_value=0)
+                 .reindex(columns=states, fill_value=0).add_suffix("_mws"))
+        areas.loc["BALTIC"] = areas.sum()
+        totals = " | ".join(f"{state} {ek:.1f}" for state, ek in zip(states, areas.loc["BALTIC"]))
+        logger.info(f"Inertia MWs - {totals}")
 
         active = pd.DataFrame(columns=["mrid", "name", "Area"])
         if not self.inputs.uap_outages.empty:
@@ -373,11 +391,6 @@ class OutagePlanIncompatibilityAssessment:
             if not relevant.empty:
                 active = relevant[relevant["asset_type"].isin(["GEN", "SCON"])]
         active_ids = active["mrid"].fillna("").astype(str).str.lstrip("_")
-
-        units["in_outage"] = unit_ids.isin(active_ids[active_ids != ""])
-        units["conflict"] = units["in_outage"] & (units["model_status"] == "connected")
-        if units["conflict"].any():
-            logger.warning(f"UAP says OUT but model says ON: {units.loc[units['conflict'], 'plant'].tolist()}")
 
         # Active outages without a ratings row stay visible in results with unknown Ek
         unmatched = active[~active_ids.isin(unit_ids[unit_ids != ""])].drop_duplicates(subset=["mrid", "name"])
@@ -388,32 +401,10 @@ class OutagePlanIncompatibilityAssessment:
                 "plant": unmatched["name"].fillna("").astype(str),
                 "unit": "",
                 "mrid": unmatched["mrid"].fillna("").astype(str),
-                "model_status": "not_in_ratings",
-                "in_outage": True,
-                "conflict": False,
+                "state": "not_in_sheet",
             })], ignore_index=True)
 
-        # Available = full fleet minus planned outages
-        ek = units["ek_mws"].fillna(0)
-        areas = pd.DataFrame({
-            "area": units["area"],
-            "total_mws": ek,
-            "scheduled_mws": ek.where(units["model_status"] == "connected", 0),
-            "missing_mws": ek.where(units["in_outage"], 0),
-            "n_in_outage": units["in_outage"],
-            "n_conflicts": units["conflict"],
-        }).groupby("area").sum()
-        areas["available_mws"] = areas["total_mws"] - areas["missing_mws"]
-        areas["delta_mws"] = areas["available_mws"] - areas["scheduled_mws"]
-        status_counts = pd.crosstab(units["area"], units["model_status"]).reindex(
-            columns=["connected", "offline", "not_in_model", "not_in_ratings"], fill_value=0)
-        areas = areas.join(status_counts.add_prefix("n_")).reset_index()
-
-        totals = areas[["total_mws", "missing_mws", "available_mws", "scheduled_mws"]].sum()
-        logger.info(f"Inertia MWs - total {totals['total_mws']:.1f} | missing {totals['missing_mws']:.1f} "
-                    f"| available {totals['available_mws']:.1f} | scheduled {totals['scheduled_mws']:.1f}")
-
-        self.opi_results = {**(self.opi_results or {}), "inertia-areas": areas, "inertia-units": units}
+        self.opi_results = {**(self.opi_results or {}), "inertia-areas": areas.reset_index(), "inertia-units": units}
 
     def get_opi_model(self):
         logger.info("Retrieving model")
