@@ -356,22 +356,23 @@ class OutagePlanIncompatibilityAssessment:
             "mrid": ratings["mRID"].fillna("").astype(str).str.strip(),
             "ek_mws": pd.to_numeric(ratings["Ek MWs"], errors="coerce"),
         })
-        unparsed = units.loc[ratings["Ek MWs"].notna() & units["ek_mws"].isna(), "plant"].tolist()
+        unparsed = units.loc[units["ek_mws"].isna(), "plant"].tolist()
         if unparsed:
-            logger.warning(f"Ek not numeric for {unparsed}, counted as 0")
+            logger.warning(f"Ek missing or not numeric for {unparsed}, counted as 0")
 
-        # On a main island bus with the outages applied; at 0 MW only synchronous condensers are online
         network = self.pp_network
         network.set_working_variant(self.outage_configuration_id)
         buses = network.get_buses()
         generators = network.get_generators(attributes=["bus_id", "target_p", "CGMES.synchronousMachineType"])
         network.set_working_variant('InitialState')
-        online = (generators["bus_id"].isin(buses.index[buses["connected_component"] == 0])
-                  & (generators["target_p"].ne(0) | generators["CGMES.synchronousMachineType"].eq("condenser")))
 
         # Ids are compared without the leading underscore on all sides
-        online.index = online.index.str.lstrip("_")
+        generators.index = generators.index.str.lstrip("_")
         unit_ids = units["mrid"].str.lstrip("_")
+        # Online: in the island of most rated units (not the largest one when cut off from PL); at 0 MW only condensers
+        island = generators["bus_id"].map(buses["connected_component"])
+        online = (island.isin(unit_ids.map(island).mode())
+                  & (generators["target_p"].ne(0) | generators["CGMES.synchronousMachineType"].eq("condenser")))
         units["state"] = unit_ids.map(online).map({True: "online", False: "offline"}).fillna("not_in_model")
         # Same outages as in the N-1, manual corrections included
         units.loc[unit_ids.isin(self.confirmed_outages["equipment"].str.lstrip("_")), "state"] = "outage"
