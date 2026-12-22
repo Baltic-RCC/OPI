@@ -353,7 +353,7 @@ class OutagePlanIncompatibilityAssessment:
             "area": ratings["Area"].fillna("").astype(str).str.strip(),
             "plant": ratings["Plant"].fillna("").astype(str).str.strip(),
             "unit": ratings["Unit ID"].fillna("").astype(str).str.strip(),
-            "mrid": ratings["ID"].fillna("").astype(str).str.strip(),
+            "mrid": ratings["mRID"].fillna("").astype(str).str.strip(),
             "ek_mws": pd.to_numeric(ratings["Ek MWs"], errors="coerce"),
         })
         unparsed = units.loc[ratings["Ek MWs"].notna() & units["ek_mws"].isna(), "plant"].tolist()
