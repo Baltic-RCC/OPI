@@ -9,3 +9,6 @@ inputs/*/uap/*
 !inputs/*/uap/.gitkeep
 results/*
 !results/.gitkeep
+
+# CA chain added by the CI build, never commit
+certs/
