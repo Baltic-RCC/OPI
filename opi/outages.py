@@ -5,7 +5,7 @@ import isodate
 import logging
 from pathlib import Path
 from typing import Optional, List
-from loadflow_engine.helper import get_network_elements_by_ids
+from opi.loadflow_engine import get_network_elements_by_ids
 from opi.integrations import get_docs_by_query, ELK_UAP_INDEX
 from opi.region import EXTERNAL_AREAS, UAP_EXCLUDED_EICS, UAP_EXCLUDED_NAMES
 
@@ -189,7 +189,8 @@ def get_outage_grid_id(relevant_outages_df: pd.DataFrame, element_df: pd.DataFra
 
         # Return IDs
         grid_id_series = merged_df.loc[merged_df['_merge'] == 'both', 'grid_element_id'].dropna()
-        # Make sure mrid starts with '_'
+        # Make sure mrid starts with '_'; replace() leaves an all-empty mrid column as float
+        merged_df['mrid'] = merged_df['mrid'].astype(object)
         mask = (merged_df['mrid'].notna() &
                 (merged_df['mrid'] != "") &
                 ~merged_df['mrid'].astype(str).str.startswith("_").astype(bool))
@@ -208,24 +209,25 @@ def get_outage_grid_id(relevant_outages_df: pd.DataFrame, element_df: pd.DataFra
 
 
 def get_known_network_elements(network: pp.network, ids: List[str]) -> pd.DataFrame:
-    """Network elements for ids. The lookup raises on an id missing from the model, so after a failure the ids
-    are looked up one by one and missing ones skipped; fails only when no id can be looked up."""
+    """Network elements for ids. The lookup skips ids missing from the model with a warning; after any other failure
+    the ids are looked up one by one and failing ones skipped. Fails when no id is found."""
     try:
-        return get_network_elements_by_ids(network, ids)
+        elements = get_network_elements_by_ids(network, ids)
     except Exception as error:
         logger.debug(f"Network element lookup failed ({error}), looking up ids one by one")
-
-    found, missing = [], []
-    for element_id in ids:
-        try:
-            found.append(get_network_elements_by_ids(network, [element_id]))
-        except Exception:
-            missing.append(element_id)
-    if not found:
+        found, missing = [], []
+        for element_id in ids:
+            try:
+                found.append(get_network_elements_by_ids(network, [element_id]))
+            except Exception:
+                missing.append(element_id)
+        if missing:
+            logger.error(f"{len(missing)} id(s) not found in the model, skipped: {missing}")
+        elements = pd.concat(found) if found else pd.DataFrame()
+    if elements.empty:
         raise RuntimeError(f"Network element lookup failed for all {len(ids)} id(s)")
-    logger.error(f"{len(missing)} id(s) not found in the model, skipped: {missing}")
 
-    return pd.concat(found)
+    return elements
 
 
 def outage_assessment(network: pp.network,
@@ -369,6 +371,35 @@ def get_uap_outages(time_horizon: str, uap_time: datetime.datetime, uap_query_of
         raise ValueError(f"UAP batch in '{index}' has no {missing} field(s)")
 
     return response[response['asset_type'] != 'PROD'].reset_index(drop=True)
+
+
+def read_uap_file(path: str) -> pd.DataFrame:
+    """UAP batch of a local run from the OPC tool xlsx export (header on row 4): cancelled rows dropped, the area from
+    the CASE_ID start (area code, or TP_ and area code), times as given in the file; OUT and SSS rows without PROD."""
+    data = pd.read_excel(path, skiprows=3, dtype=str).dropna(how='all')
+    columns = {'CASE-TYPE': 'outage_type', 'ELEMENT-TYPE': 'asset_type', 'LONG-NAME': 'name',
+               'ELEMENT-ID-EIC': 'eic', 'ELEMENT-ID-MRID': 'mrid'}
+    missing = [column for column in ['STATUS', 'CASE_ID', 'DATE-FROM', 'TIME-FROM', 'DATE-TO', 'TIME-TO', *columns]
+               if column not in data.columns]
+    if missing:
+        raise ValueError(f"UAP file {path} has no {missing} column(s)")
+    data = data[data['STATUS'] != 'CAN']
+    outages = data[list(columns)].rename(columns=columns)
+    outages['start_date'] = pd.to_datetime(data['DATE-FROM'].str.strip() + ' ' + data['TIME-FROM'].str.strip(),
+                                           format='%d.%m.%Y %H:%M')
+    outages['end_date'] = pd.to_datetime(data['DATE-TO'].str.strip() + ' ' + data['TIME-TO'].str.strip(),
+                                         format='%d.%m.%Y %H:%M')
+    outages['Area'] = data['CASE_ID'].str.extract(r'^(?:TP_)?([A-Z]{2})', expand=False)
+    no_area = data.loc[outages['Area'].isna(), 'CASE_ID'].tolist()
+    if no_area:
+        logger.warning(f"{len(no_area)} UAP row(s) without an area code at the start of CASE_ID: {no_area}")
+    no_dates = outages.loc[outages['start_date'].isna() | outages['end_date'].isna(), 'name'].tolist()
+    if no_dates:
+        logger.warning(f"{len(no_dates)} UAP row(s) without start or end time, never applied: {no_dates}")
+    outages = outages[outages['outage_type'].isin(['OUT', 'SSS']) & (outages['asset_type'] != 'PROD')]
+    logger.info(f"UAP file {path}: {len(outages)} OUT/SSS outage(s) without PROD")
+
+    return outages.reset_index(drop=True)
 
 
 def set_outage_corrections(outage_enable, outage_disable):

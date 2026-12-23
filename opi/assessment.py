@@ -8,19 +8,20 @@ from dataclasses import dataclass
 from io import BytesIO
 from datetime import timezone
 from opi.network import load_network
-from loadflow_engine.security_analysis import SecurityAnalysis
+from opi.loadflow_engine import SecurityAnalysis
 from config.opi import lf_parameters as opi_lf_parameters
 from opi.timeframes import select_yr_models
 from opi.outages import run_outage_crosscheck
-from opi.outages import get_relevant_outages, get_uap_outages
+from opi.outages import get_relevant_outages, get_uap_outages, read_uap_file
 from opi.network import get_system_balance, get_cross_border_flows, get_tie_line_halves, get_violation_areas
 import pypowsybl as pp
 import zipfile
 from opi.integrations import (get_all_minio_objects, query_data, download_models_from_minio,
-                              get_lf_settings_manager, minio_service, YR_MODEL_BUCKET, YR_MODEL_FOLDER,
+                              get_lf_settings_manager, get_minio_service, YR_MODEL_BUCKET, YR_MODEL_FOLDER,
                               ELK_SERVER, ELK_UAP_INDEX, INPUT_BUCKET, INPUT_FOLDER, MODEL_EXPORT_BUCKET, MODEL_EXPORT_FOLDER)
 from opi.timeframes import get_opi_week_number, get_result_opi_year
 from opi.integrations import send_opi_results_to_elk, send_to_rabbit, SAR_BUCKET, SAR_FOLDER, RMQ_EXCHANGE_SAR
+from opi.integrations import save_to_dir, get_local_models
 from opi.common import log_context
 from opi.region import (MERGE_TYPE, ASSESSED_AREAS, EXTERNAL_AREAS, AREA_TSO_NAMES, EXPORT_NAME_REPLACE,
                         normalize_area)
@@ -139,15 +140,20 @@ def contingencies_from_dataframe(data: str | pd.DataFrame) -> List[Contingency]:
 
 
 def get_loadflow_settings(lf_parameters_key: str, elk_server: str) -> tuple[pp.loadflow.Parameters, pp.security.Parameters]:
-    """LF parameters from the ELK settings manager, the repository set of the same name as fallback, and SA parameters."""
-    try:
-        lf_settings_manager = get_lf_settings_manager(elk_server, lf_parameters_key)
-        lf_parameters = lf_settings_manager.build_pypowsybl_parameters()
-        logger.info(f"LF settings loaded from Elasticsearch settings manager: {lf_parameters_key}")
-    except Exception as error:
-        logger.error(f"LF settings retrieving from Elasticsearch failed: {error}")
-        logger.info(f"Using LF settings defined in repository: {lf_parameters_key}")
+    """LF parameters from the ELK settings manager, the repository set of the same name as fallback or without ELK,
+    and SA parameters."""
+    if not elk_server:
+        logger.info(f"ELK not configured, using LF settings defined in repository: {lf_parameters_key}")
         lf_parameters = getattr(opi_lf_parameters, lf_parameters_key)
+    else:
+        try:
+            lf_settings_manager = get_lf_settings_manager(elk_server, lf_parameters_key)
+            lf_parameters = lf_settings_manager.build_pypowsybl_parameters()
+            logger.info(f"LF settings loaded from Elasticsearch settings manager: {lf_parameters_key}")
+        except Exception as error:
+            logger.error(f"LF settings retrieving from Elasticsearch failed: {error}")
+            logger.info(f"Using LF settings defined in repository: {lf_parameters_key}")
+            lf_parameters = getattr(opi_lf_parameters, lf_parameters_key)
 
     sa_parameters = pp.security.Parameters(load_flow_parameters=lf_parameters,
                                            provider_parameters=opi_lf_parameters.SA_PROVIDER)
@@ -178,9 +184,9 @@ def get_input_data(time_horizon: str, minio_bucket: str, data_import_folder: str
         contingency_df = pd.read_excel(contingencies_path)
     else:
         assessed_element_df = pd.read_excel(
-            BytesIO(minio_service.download_object(minio_bucket, f'{data_import_folder}/assessed_element_list.xlsx')))
+            BytesIO(get_minio_service().download_object(minio_bucket, f'{data_import_folder}/assessed_element_list.xlsx')))
         contingency_df = pd.read_excel(
-            BytesIO(minio_service.download_object(minio_bucket, f'{data_import_folder}/contingency_list.xlsx')))
+            BytesIO(get_minio_service().download_object(minio_bucket, f'{data_import_folder}/contingency_list.xlsx')))
 
     return assessed_element_df, contingency_df
 
@@ -190,7 +196,7 @@ def get_inertia_ratings(minio_bucket: str, use_local_inputs: bool = True) -> pd.
     if use_local_inputs:
         source = Path(__file__).resolve().parent.parent / "inputs" / "general" / "inertia_ratings.xlsx"
     else:
-        source = BytesIO(minio_service.download_object(minio_bucket, f"{INPUT_FOLDER}/general/inertia_ratings.xlsx"))
+        source = BytesIO(get_minio_service().download_object(minio_bucket, f"{INPUT_FOLDER}/general/inertia_ratings.xlsx"))
 
     return pd.concat(pd.read_excel(source, sheet_name=None).values(), ignore_index=True)
 
@@ -203,8 +209,10 @@ class OpiTask:
     opi_year: str
     task_version: int
     model_version: str
+    model_dir: str
     validate_models: bool
     send_to_elk: bool
+    output_dir: str
     import_minio_models: bool
     reconnect_outages: bool
     export_models: bool
@@ -227,25 +235,33 @@ class RunInputs:
     lf_settings: dict[str, tuple[pp.loadflow.Parameters, pp.security.Parameters]]
     assessed_elements_df: pd.DataFrame
     contingencies_df: pd.DataFrame
+    assessed_elements: List[AssessedElement]
+    contingencies: List[Contingency]
     uap_outages: pd.DataFrame
     # None when inertia is off or the ratings could not be loaded
     inertia_ratings: pd.DataFrame | None
 
     @classmethod
     def load(cls, time_horizon: str, lf_settings_keys: list[str], use_local_inputs: bool, data_import_folder: str,
-             uap_time: datetime, uap_query_offset: str, inertia_enabled: bool) -> "RunInputs":
+             uap_time: datetime, uap_query_offset: str, inertia_enabled: bool, uap_file: str = "") -> "RunInputs":
         lf_settings = {key: get_loadflow_settings(key, elk_server=ELK_SERVER) for key in lf_settings_keys}
         assessed_elements_df, contingencies_df = get_input_data(time_horizon, INPUT_BUCKET, data_import_folder,
                                                                 use_local_inputs=use_local_inputs)
-        uap_outages = get_uap_outages(time_horizon=time_horizon, uap_time=uap_time,
-                                      uap_query_offset=uap_query_offset, index=ELK_UAP_INDEX)
+        assessed_elements = assessed_elements_from_dataframe(data=assessed_elements_df)
+        contingencies = contingencies_from_dataframe(data=contingencies_df)
+        if uap_file:
+            uap_outages = read_uap_file(uap_file)
+        else:
+            uap_outages = get_uap_outages(time_horizon=time_horizon, uap_time=uap_time,
+                                          uap_query_offset=uap_query_offset, index=ELK_UAP_INDEX)
         inertia_ratings = None
         if inertia_enabled:
             try:
                 inertia_ratings = get_inertia_ratings(INPUT_BUCKET, use_local_inputs=use_local_inputs)
             except Exception as error:
                 logger.error(f"Inertia ratings loading failed, inertia not calculated: {error}")
-        return cls(lf_settings, assessed_elements_df, contingencies_df, uap_outages, inertia_ratings)
+        return cls(lf_settings, assessed_elements_df, contingencies_df, assessed_elements, contingencies, uap_outages,
+                   inertia_ratings)
 
 
 class OutagePlanIncompatibilityAssessment:
@@ -255,8 +271,6 @@ class OutagePlanIncompatibilityAssessment:
         self.task = task
         self.inputs = inputs
 
-        self.assessed_elements: List[AssessedElement] = []
-        self.contingencies: List[Contingency] = []
         self.model_meta = None
         self.model_data = None
         self.pp_network = None
@@ -290,9 +304,6 @@ class OutagePlanIncompatibilityAssessment:
         })
 
         logger.info("Starting new OPI task")
-        # Built per timestamp: loadflow_engine gets its own objects
-        self.assessed_elements = assessed_elements_from_dataframe(data=self.inputs.assessed_elements_df)
-        self.contingencies = contingencies_from_dataframe(data=self.inputs.contingencies_df)
         self.get_opi_model()
         self.load_model_data()
         if task.validate_models:
@@ -313,6 +324,8 @@ class OutagePlanIncompatibilityAssessment:
                 logger.error(f"Inertia calculation failed: {error}")
         if self.opi_results:
             self.update_result_metadata()
+            if task.output_dir:
+                self.save_results_to_dir(task.output_dir)
 
             if task.send_to_elk is True:
                 if not self.send_results_to_elk():
@@ -333,25 +346,44 @@ class OutagePlanIncompatibilityAssessment:
             raise RuntimeError(f"Security analysis diverged, no OPI results for timestamp {task.scenario_timestamp}")
 
     def calculate_inertia(self) -> None:
-        """Kinetic energy (Ek, MWs) of rated units per area: total fleet, scheduled in model, missing due to UAP outages."""
+        """Kinetic energy (Ek, MWs) of rated units by state with the outages applied, per unit and summed per area."""
         ratings = self.inputs.inertia_ratings
 
         units = pd.DataFrame({
             "area": ratings["Area"].fillna("").astype(str).str.strip(),
             "plant": ratings["Plant"].fillna("").astype(str).str.strip(),
             "unit": ratings["Unit ID"].fillna("").astype(str).str.strip(),
-            "mrid": ratings["ID"].fillna("").astype(str).str.strip(),
+            "mrid": ratings["mRID"].fillna("").astype(str).str.strip(),
             "ek_mws": pd.to_numeric(ratings["Ek MWs"], errors="coerce"),
         })
-        unparsed = units.loc[ratings["Ek MWs"].notna() & units["ek_mws"].isna(), "plant"].tolist()
+        unparsed = units.loc[units["ek_mws"].isna(), "plant"].tolist()
         if unparsed:
-            logger.warning(f"Ek not numeric for {unparsed}, counted as 0")
+            logger.warning(f"Ek missing or not numeric for {unparsed}, counted as 0")
+
+        network = self.pp_network
+        network.set_working_variant(self.outage_configuration_id)
+        buses = network.get_buses()
+        generators = network.get_generators(attributes=["bus_id", "target_p", "CGMES.synchronousMachineType"])
+        network.set_working_variant('InitialState')
 
         # Ids are compared without the leading underscore on all sides
-        connected = self.pp_network.get_generators()["connected"]
-        connected.index = connected.index.str.lstrip("_")
+        generators.index = generators.index.str.lstrip("_")
         unit_ids = units["mrid"].str.lstrip("_")
-        units["model_status"] = unit_ids.map(connected).map({True: "connected", False: "offline"}).fillna("not_in_model")
+        # Online: in the island of most rated units (not the largest one when cut off from PL); at 0 MW only condensers
+        island = generators["bus_id"].map(buses["connected_component"])
+        online = (island.isin(unit_ids.map(island).mode())
+                  & (generators["target_p"].ne(0) | generators["CGMES.synchronousMachineType"].eq("condenser")))
+        units["state"] = unit_ids.map(online).map({True: "online", False: "offline"}).fillna("not_in_model")
+        # Same outages as in the N-1, manual corrections included
+        units.loc[unit_ids.isin(self.confirmed_outages["equipment"].str.lstrip("_")), "state"] = "outage"
+
+        # One state per unit: the states of an area add up to its ratings
+        states = ["online", "offline", "outage", "not_in_model"]
+        areas = (units.groupby(["area", "state"])["ek_mws"].sum().unstack(fill_value=0)
+                 .reindex(columns=states, fill_value=0).add_suffix("_mws"))
+        areas.loc["BALTIC"] = areas.sum()
+        totals = " | ".join(f"{state} {ek:.1f}" for state, ek in zip(states, areas.loc["BALTIC"]))
+        logger.info(f"Inertia MWs - {totals}")
 
         active = pd.DataFrame(columns=["mrid", "name", "Area"])
         if not self.inputs.uap_outages.empty:
@@ -360,11 +392,6 @@ class OutagePlanIncompatibilityAssessment:
             if not relevant.empty:
                 active = relevant[relevant["asset_type"].isin(["GEN", "SCON"])]
         active_ids = active["mrid"].fillna("").astype(str).str.lstrip("_")
-
-        units["in_outage"] = unit_ids.isin(active_ids[active_ids != ""])
-        units["conflict"] = units["in_outage"] & (units["model_status"] == "connected")
-        if units["conflict"].any():
-            logger.warning(f"UAP says OUT but model says ON: {units.loc[units['conflict'], 'plant'].tolist()}")
 
         # Active outages without a ratings row stay visible in results with unknown Ek
         unmatched = active[~active_ids.isin(unit_ids[unit_ids != ""])].drop_duplicates(subset=["mrid", "name"])
@@ -375,38 +402,32 @@ class OutagePlanIncompatibilityAssessment:
                 "plant": unmatched["name"].fillna("").astype(str),
                 "unit": "",
                 "mrid": unmatched["mrid"].fillna("").astype(str),
-                "model_status": "not_in_ratings",
-                "in_outage": True,
-                "conflict": False,
+                "state": "not_in_sheet",
             })], ignore_index=True)
 
-        # Available = full fleet minus planned outages
-        ek = units["ek_mws"].fillna(0)
-        areas = pd.DataFrame({
-            "area": units["area"],
-            "total_mws": ek,
-            "scheduled_mws": ek.where(units["model_status"] == "connected", 0),
-            "missing_mws": ek.where(units["in_outage"], 0),
-            "n_in_outage": units["in_outage"],
-            "n_conflicts": units["conflict"],
-        }).groupby("area").sum()
-        areas["available_mws"] = areas["total_mws"] - areas["missing_mws"]
-        areas["delta_mws"] = areas["available_mws"] - areas["scheduled_mws"]
-        status_counts = pd.crosstab(units["area"], units["model_status"]).reindex(
-            columns=["connected", "offline", "not_in_model", "not_in_ratings"], fill_value=0)
-        areas = areas.join(status_counts.add_prefix("n_")).reset_index()
-
-        totals = areas[["total_mws", "missing_mws", "available_mws", "scheduled_mws"]].sum()
-        logger.info(f"Inertia MWs - total {totals['total_mws']:.1f} | missing {totals['missing_mws']:.1f} "
-                    f"| available {totals['available_mws']:.1f} | scheduled {totals['scheduled_mws']:.1f}")
-
-        self.opi_results = {**(self.opi_results or {}), "inertia-areas": areas, "inertia-units": units}
+        self.opi_results = {**(self.opi_results or {}), "inertia-areas": areas.reset_index(), "inertia-units": units}
 
     def get_opi_model(self):
         logger.info("Retrieving model")
 
+        # Local model folder: model by the scenario time in its file name, Y-1 the one of the timestamp's season
+        if self.task.model_dir:
+            models = get_local_models(self.task.model_dir)
+            if self.task.time_horizon == 'YR':
+                matches = select_yr_models(models, self.task.scenario_timestamp)
+            else:
+                matches = [item for item in models if item['@scenario_timestamp'] == self.task.timestamp]
+            if not matches:
+                raise ValueError(f"Model for {self.task.scenario_timestamp} not found in {self.task.model_dir}")
+            model = max(matches, key=lambda item: item['last_modified'])
+            if len(matches) > 1:
+                logger.warning(f"{len(matches)} models for {model['@scenario_timestamp']} in {self.task.model_dir}, "
+                               f"using latest modified: {model['name']}")
+            model_data = [model['path'].read_bytes()]
+            logger.info(f"Model retrieved: {model['path']}")
+
         # Y-1 fallback: model of the timestamp's season from the MinIO folder
-        if self.task.import_minio_models and self.task.time_horizon == 'YR':
+        elif self.task.import_minio_models and self.task.time_horizon == 'YR':
             bucket, folder = YR_MODEL_BUCKET, f'{YR_MODEL_FOLDER}/{self.task.opi_year}/'
             matches = select_yr_models(get_all_minio_objects(bucket=bucket, folder=folder), self.task.scenario_timestamp)
             if not matches:
@@ -474,12 +495,12 @@ class OutagePlanIncompatibilityAssessment:
     def set_security_service(self, lf_settings_key: str) -> None:
         """Security analysis of the model with the given LF settings."""
         lf_parameters, sa_parameters = self.inputs.lf_settings[lf_settings_key]
-        self.security_service = SecurityAnalysis(network=self.pp_network, contingencies=self.contingencies,
-                                                 assessed_elements=self.assessed_elements,
+        self.security_service = SecurityAnalysis(network=self.pp_network, contingencies=self.inputs.contingencies,
+                                                 assessed_elements=self.inputs.assessed_elements,
                                                  lf_parameters=lf_parameters, sa_parameters=sa_parameters,
                                                  debug=False)
         self.areas = [normalize_area(x) for x in self.security_service.network.get_areas()['name'].to_list()]
-        # Kept on the service as before, loadflow_engine may read it
+        # Areas the security analysis checks the slack country filter against
         self.security_service.present_igms = self.areas
         self.lf_settings_key = lf_settings_key
 
@@ -551,7 +572,7 @@ class OutagePlanIncompatibilityAssessment:
 
         self.crosschecked_element_df = run_outage_crosscheck(self.security_service.network,
                                                              self.inputs.assessed_elements_df,
-                                                             self.contingencies,
+                                                             self.inputs.contingencies,
                                                              set_timestamp=self.task.scenario_timestamp,
                                                              outages=self.inputs.uap_outages)
 
@@ -661,9 +682,7 @@ class OutagePlanIncompatibilityAssessment:
             logger.warning(f"Model with outages applied does not solve ({self.outage_lf_status}), "
                            f"border flows and system balance may show pre-outage values")
         elif lf_settings_key != self.lf_settings_key:
-            # New security analysis with the settings that solved the model, loadflow_engine gets its own objects
-            self.assessed_elements = assessed_elements_from_dataframe(data=self.inputs.assessed_elements_df)
-            self.contingencies = contingencies_from_dataframe(data=self.inputs.contingencies_df)
+            # New security analysis with the settings that solved the model
             self.set_security_service(lf_settings_key)
 
         # Run security assessment scenario
@@ -679,9 +698,12 @@ class OutagePlanIncompatibilityAssessment:
             opi_result_violations = self.security_service.processed_limit_violations
             opi_result_violations = opi_result_violations[opi_result_violations['limit_type'] == 'CURRENT']
             if self.base_case_violations is not None and 'subject_id' in opi_result_violations.columns:
-                # Elements already violated in the base case before the outages were applied
+                # Elements already violated in the base case before the outages were applied; a tie line ('half1 + half2')
+                # is reported on the half of its violated side, as in the N-1 violations
+                halves = self.base_case_violations['subject_id'].astype(str).str.split(' + ', regex=False)
+                pre_outage_ids = halves.str[-1].where(self.base_case_violations['side'] == 'TWO', halves.str[0])
                 opi_result_violations = opi_result_violations.assign(
-                    pre_outage_violation=opi_result_violations['subject_id'].isin(self.base_case_violations['subject_id']))
+                    pre_outage_violation=opi_result_violations['subject_id'].isin(pre_outage_ids))
             opi_result_diverged_contingencies = pd.DataFrame(
                 [{"mrid": key, "status": value.status} for key, value in self.security_service.results.post_contingency_results.items() if
                  value.status.name not in ('CONVERGED', 'NO_IMPACT')])
@@ -707,7 +729,8 @@ class OutagePlanIncompatibilityAssessment:
         logger.info(f"OPI calculation completed")
 
     def export_model_to_minio(self, bucket: str, folder: str) -> None:
-        """Save OPI outage variant to MinIO: original EQ, TP and boundary files with updated SSH per TSO and SV."""
+        """Save OPI outage variant to MinIO, or to output_dir in a local run: original EQ, TP and boundary files with
+        updated SSH per TSO and SV."""
         network = self.security_service.network
         try:
             network.set_working_variant(self.outage_configuration_id)
@@ -726,12 +749,16 @@ class OutagePlanIncompatibilityAssessment:
                         model_zip.writestr(name, original.read(name))
                 for name in exported.namelist():
                     if "_SSH" in name:
-                        original_part = f"-{AREA_TSO_NAMES[name.split('_')[-2]]}_SSH_"
+                        original_part = rf"[-_]{re.escape(AREA_TSO_NAMES[name.split('_')[-2]])}_SSH_"
                     else:
                         original_part = "_SV_"
-                    new_name = next(n for n in original.namelist() if original_part in n)
+                    new_name = next(n for n in original.namelist() if re.search(original_part, n))
                     for old, new in EXPORT_NAME_REPLACE.items():
                         new_name = new_name.replace(old, new)
+                    # Source profile stored as plain XML: no zip per profile
+                    if not new_name.endswith(".zip"):
+                        model_zip.writestr(new_name, exported.read(name))
+                        continue
                     profile_buffer = BytesIO()
                     with zipfile.ZipFile(profile_buffer, "w", zipfile.ZIP_DEFLATED) as profile_zip:
                         profile_zip.writestr(new_name.replace(".zip", ".xml"), exported.read(name))
@@ -746,19 +773,21 @@ class OutagePlanIncompatibilityAssessment:
             if not replaced:
                 logger.warning(f"No version field in model name {model_name}, exported with the source version")
             model_buffer.name = f"{folder}/{self.task.time_horizon}/OPI_{model_name}_{uuid.uuid4()}.zip"
-            minio_service.upload_object(file_path_or_file_object=model_buffer, bucket_name=bucket)
-            self.exported_model_reference = model_buffer.name
-            logger.info(f"OPI model saved to MinIO: {bucket}/{model_buffer.name}")
+            if self.task.output_dir:
+                logger.info(f"OPI model saved to {save_to_dir(model_buffer, self.task.output_dir)}")
+            else:
+                get_minio_service().upload_object(file_path_or_file_object=model_buffer, bucket_name=bucket)
+                self.exported_model_reference = model_buffer.name
+                logger.info(f"OPI model saved to MinIO: {bucket}/{model_buffer.name}")
         except Exception as error:
-            logger.exception(f"OPI model export to MinIO failed: {error!r}")
+            logger.exception(f"OPI model export failed: {error!r}")
         finally:
             network.set_working_variant('InitialState')
 
     def provide_sar(self) -> None:
         """SecurityAnalysisResult (NC) profile of the violations sent to opi-violations, to RabbitMQ and/or MinIO;
         nothing without violations."""
-        from nc_data_exchange import profile_constructor
-        from nc_data_exchange.profiles.SecurityAnalysisResult import BaseCasePowerFlowResult, ContingencyPowerFlowResult
+        from opi.nc_data_exchange import Profile, BaseCasePowerFlowResult, ContingencyPowerFlowResult
 
         task = self.task
         scenario_time = f"{task.timestamp.isoformat(timespec='seconds')}Z"
@@ -793,7 +822,7 @@ class OutagePlanIncompatibilityAssessment:
             logger.info("No violations, SAR profile not provided")
             return
 
-        profile = profile_constructor.Profile(profile_name='SecurityAnalysisResult')
+        profile = Profile(profile_name='SecurityAnalysisResult')
         profile.add_document_header(scenarioTime=scenario_time, publisher="38X-BALTIC-RSC-H",
                                     version=str(task.task_version),
                                     wasGeneratedBy=f"OPI-{task.time_horizon}-{self.run_id}-SAR")
@@ -815,7 +844,7 @@ class OutagePlanIncompatibilityAssessment:
             sar_buffer = BytesIO(sar)
             sar_buffer.name = (f"{SAR_FOLDER}/{task.time_horizon}/{task.timestamp:%Y%m%d}/SAR_{task.timestamp:%Y%m%dT%H%M}Z_"
                                f"{task.time_horizon}_{task.task_version}_{uuid.uuid4()}.xml")
-            minio_service.upload_object(file_path_or_file_object=sar_buffer, bucket_name=SAR_BUCKET)
+            get_minio_service().upload_object(file_path_or_file_object=sar_buffer, bucket_name=SAR_BUCKET)
             logger.info(f"SAR profile saved to MinIO: {SAR_BUCKET}/{sar_buffer.name}")
 
     def update_result_metadata(self):
@@ -838,6 +867,16 @@ class OutagePlanIncompatibilityAssessment:
                 result_df['opi_month'] = str(timestamp.month)
                 result_df['opi_year'] = get_result_opi_year(timestamp, self.task.time_horizon, self.task.opi_year)
 
+
+    def save_results_to_dir(self, output_dir: str) -> None:
+        """Result tables of the timestamp as CSV, one file per opi-* index, next to the report in output_dir."""
+        folder = Path(output_dir) / f"{self.task.timestamp:%Y%m%dT%H%M}Z_v{self.task.task_version}"
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, result_df in self.opi_results.items():
+            if not result_df.empty:
+                # BOM so that Excel reads the UTF-8 names
+                result_df.to_csv(folder / f"{name}.csv", index=False, encoding="utf-8-sig")
+        logger.info(f"Results saved to {folder}")
 
     def send_results_to_elk(self):
 

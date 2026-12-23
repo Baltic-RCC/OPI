@@ -1,0 +1,43 @@
+OPI: Outage Planning Incompatibility assessment
+Copyright (c) Baltic RCC OÜ
+https://github.com/Baltic-RCC/OPI
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+This notice applies to the files of this repository, except the third-party
+files listed below and the licence texts in licenses/.
+
+opi/nc_data_exchange.py is adapted from nc-data-exchange 0.1.0 (MPL-2.0),
+https://github.com/Baltic-RCC/NC-Data-Exchange.
+
+
+Third-party files in this repository
+------------------------------------
+
+opi/rdfs/rdfs_DocumentHeader.json
+opi/rdfs/rdfs_SecurityAnalysisResult.json
+
+  ENTSO-E Document Header vocabulary 2.3.1 and Security Analysis Result
+  vocabulary 2.3.0, converted from RDFS to JSON. Rights holder: ENTSO-E.
+  Licensed under the Apache License, Version 2.0 (licenses/Apache-2.0.txt).
+
+  NOTICE file of the ENTSO-E Application Profiles Library:
+
+    Apache ENTSO-E Application Profiles Library
+
+    Copyright 2025 The Apache Software Foundation.
+
+    Portions of this software/artifacts were developed at ENTSO-E (https://www.entsoe.eu/).
+
+
+Runtime dependencies
+--------------------
+
+The packages OPI installs are not part of this repository. They are listed in
+DEPENDENCY_LICENSES.md, with their licence texts in
+licenses/THIRD_PARTY_LICENSES.txt.
+
+The pypowsybl package also contains native libraries (OR-Tools, SuiteSparse KLU,
+SUNDIALS) whose licences it does not list.

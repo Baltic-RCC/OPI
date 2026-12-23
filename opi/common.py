@@ -104,12 +104,16 @@ def setup_logging(level: int = logging.INFO) -> None:
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(logging.Formatter(fmt=LOG_FORMAT, datefmt=DATE_FORMAT))
     logging.basicConfig(level=level, handlers=[handler], force=True)
+    logging.getLogger("pika").setLevel(logging.WARNING)
 
 
 def add_elk_handler(elk_server: str, elk_api_key: str, index: str = "opi-logs") -> None:
-    """Send root logs to ELK if the server is reachable."""
-    from brcc_apis import elk_logger
-    elk_handler = elk_logger.ElkLoggingHandler(elk_server=elk_server, index=index, api_key=elk_api_key)
+    """Send root logs to ELK if the server is set and reachable."""
+    if not elk_server:
+        logging.getLogger(__name__).info(f"ELK not configured, logs not sent to '{index}'")
+        return
+    from opi.integrations.elastic import ElkLoggingHandler
+    elk_handler = ElkLoggingHandler(elk_server=elk_server, index=index, api_key=elk_api_key)
     if elk_handler.connected:
         logging.getLogger().addHandler(elk_handler)
     else:

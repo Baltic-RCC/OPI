@@ -1,5 +1,6 @@
 from opi.integrations import send_excel_to_minio
 from opi.integrations import get_docs_by_query
+from opi.integrations import save_to_dir
 from opi.timeframes import get_opi_timestamps, get_opi_year, get_opi_period, get_run_time
 from opi.common import parse_app_properties
 from opi.integrations import set_task_version
@@ -13,7 +14,6 @@ import datetime
 import openpyxl
 import openpyxl.styles
 from io import BytesIO
-from pathlib import Path
 from openpyxl.worksheet.worksheet import Worksheet
 from openpyxl.utils.dataframe import dataframe_to_rows
 
@@ -34,12 +34,11 @@ def set_headers(worksheet: Worksheet, row: int, col: int, val: str):
     worksheet.cell(row=row, column=col, value=val.upper()).font = openpyxl.styles.Font(bold=True)
 
 
-def opi_results_to_excel(results: tuple, time_horizon: str = '', year='', export_locally=False):
+def opi_results_to_excel(results: tuple, time_horizon: str = '', year=''):
     now = datetime.datetime.now().strftime(format='%Y-%m-%d_%H:%M:%S')
     sign_col = {"WK": "opi_week", "MO": "opi_month", "YR": "opi_year"}[time_horizon]
     signature = f'{time_horizon[0]}{results[0][0][0][sign_col][0]}'
     file_name = f'OPI_results_{time_horizon}_{signature}_{now}.xlsx'
-    out_path = Path(__file__).parent.parent.joinpath(file_name)
     # template = openpyxl.load_workbook(Path(__file__).parent.parent.joinpath('inputs/opi_template.xlsx'))
     merged_results, df_names = results
     # split_results = [item for sublist in merged_results for item in sublist]
@@ -127,9 +126,6 @@ def opi_results_to_excel(results: tuple, time_horizon: str = '', year='', export
 
     for worksheet in workbook.worksheets:
         format_numbers(worksheet=worksheet)
-    if export_locally:
-        workbook.save(out_path)
-        logger.info(f"Results exported -> {out_path}")
 
     excel_buffer = BytesIO()
     excel_buffer.name = f'{file_name}'
@@ -152,6 +148,77 @@ ignore_columns2 = {'low_voltage_limit', 'high_voltage_limit', 'nominal_v', 'limi
                    'CGMES.RatioTapChanger2', 'CGMES.Terminal1', 'CGMES.Terminal2', 'CGMES.Terminal3',
                    'CGMES.Terminal_Boundary', 'CGMES.TransformerEnd1', 'CGMES.TransformerEnd2', 'CGMES.TransformerEnd3'}
 ignore_columns3 = {'subject_id', 'contingency_id', '@run_id', 'limit_reduction', 'acceptable_duration'}
+
+
+def shape_report_table(index: str, elk_df: pd.DataFrame) -> pd.DataFrame:
+    """Report table of one opi-* index: columns dropped, violations over the report thresholds, numbers rounded."""
+    elk_df.drop(columns=list(ignore_columns), errors='ignore', inplace=True)
+    if index != "violations":
+        elk_df.drop(columns=list(ignore_columns2), errors='ignore', inplace=True)
+    if index == "violations":
+        if elk_df.empty:
+            elk_df = pd.DataFrame(
+                columns=['subject_name', 'limit_type', 'limit_name', 'limit', 'value', 'side', 'subject_type',
+                         'contingency_name', 'area', 'substation_name', 'nominal_v', 'base_case_value',
+                         'value_percent', 'base_case_value_percent', 'base_case_violation', '@scenario_timestamp',
+                         '@time_horizon', '@version', 'week_day', 'opi_week', 'opi_month', 'opi_year'])
+        else:
+            elk_df.drop(columns=list(ignore_columns3), errors='ignore', inplace=True)
+            elk_df = elk_df[(elk_df['limit_type'] == "CURRENT") & ~elk_df['area'].isin(EXTERNAL_AREAS)]
+            # Keep only values that are considered over OPI violation deadbands
+            elk_df = elk_df[
+                (
+                        (elk_df['subject_type'].isin(["LINE", "TIE_LINE"])) &
+                        (elk_df['value_percent'] >= LINE_REPORT_THRESHOLD)
+                ) |
+                (
+                        (
+                                (elk_df['subject_type'] == "TWO_WINDINGS_TRANSFORMER") |
+                                (elk_df['subject_type'] == "THREE_WINDINGS_TRANSFORMER")
+                        ) &
+                        (elk_df['value_percent'] >= TRANSFORMER_REPORT_THRESHOLD)
+                )]
+
+    if index == "branch-results":
+        if not elk_df.empty:
+            elk_df = elk_df[~elk_df['country1'].isin(EXTERNAL_AREAS)]
+            elk_df = elk_df[['subject_name'] + [c for c in elk_df.columns if c != 'subject_name']]
+    if index == "bus-results":
+        if not elk_df.empty:
+            elk_df = elk_df[
+                ['substation_name'] + [c for c in elk_df.columns if c != 'subject_name' and c != 'substation_name']]
+    num_cols = elk_df.select_dtypes(include='number').columns
+    elk_df[num_cols] = elk_df[num_cols].round(2)
+
+    return elk_df
+
+
+def get_report_tables(results: dict[str, pd.DataFrame]) -> list[pd.DataFrame]:
+    """Report tables of one timestamp from its results in memory, as main() reads them from ELK; [] without
+    system balance."""
+    report_tables = []
+    for index in index_list:
+        # As in ELK: NaN sent as 0, numbers stored as numbers, empty tables not sent, base case bus and branch results
+        result_df = results.get(index, pd.DataFrame()).fillna(0).infer_objects()
+        if index in ["bus-results", "branch-results"] and not result_df.empty:
+            result_df = result_df[result_df['contingency_id'] == '']
+        if result_df.empty:
+            if index == 'system-balance':
+                return []
+            result_df = pd.DataFrame()
+        report_tables.append(shape_report_table(index, result_df.reset_index(drop=True)))
+
+    return report_tables
+
+
+def save_report_to_dir(report_tables: list[list[pd.DataFrame]], time_horizon: str, output_dir: str) -> None:
+    """Report Excel of the timestamps with results, saved in output_dir."""
+    report_tables = [tables for tables in report_tables if tables]
+    if not report_tables:
+        logger.warning(f"No OPI results to report for {time_horizon}, report not created")
+        return
+    excel_data = opi_results_to_excel(results=(report_tables, index_list), time_horizon=time_horizon)
+    logger.info(f"Report saved to {save_to_dir(excel_data, output_dir)}")
 
 
 def main() -> None:
@@ -220,45 +287,7 @@ def main() -> None:
                     logger.warning(f"{elk_df['@run_id'].nunique()} runs found for {timestamp} ({time_horizon}, "
                                    f"version {version}), using latest run {run_id}")
                 elk_df = elk_df[elk_df['@run_id'] == run_id].reset_index(drop=True)
-            elk_df.drop(columns=list(ignore_columns), errors='ignore', inplace=True)
-            if index != "violations":
-                elk_df.drop(columns=list(ignore_columns2), errors='ignore', inplace=True)
-            if index == "violations":
-                if elk_df.empty:
-                    elk_df = pd.DataFrame(
-                        columns=['subject_name', 'limit_type', 'limit_name', 'limit', 'value', 'side', 'subject_type',
-                                 'contingency_name', 'area', 'substation_name', 'nominal_v', 'base_case_value',
-                                 'value_percent', 'base_case_value_percent', 'base_case_violation', '@scenario_timestamp',
-                                 '@time_horizon', '@version', 'week_day', 'opi_week', 'opi_month', 'opi_year'])
-                else:
-                    elk_df.drop(columns=list(ignore_columns3), errors='ignore', inplace=True)
-                    elk_df = elk_df[elk_df['limit_type'] == "CURRENT"]
-                    # Keep only values that are considered over OPI violation deadbands
-                    elk_df = elk_df[
-                        (
-                                (elk_df['subject_type'] == "LINE") &
-                                (elk_df['value_percent'] >= LINE_REPORT_THRESHOLD)
-                        ) |
-                        (
-                                (
-                                        (elk_df['subject_type'] == "TWO_WINDINGS_TRANSFORMER") |
-                                        (elk_df['subject_type'] == "THREE_WINDINGS_TRANSFORMER")
-                                ) &
-                                (elk_df['value_percent'] >= TRANSFORMER_REPORT_THRESHOLD)
-                        )]
-
-            if index == "branch-results":
-                if not elk_df.empty:
-                    elk_df = elk_df[~elk_df['country1'].isin(EXTERNAL_AREAS)]
-                    elk_df = elk_df[['subject_name'] + [c for c in elk_df.columns if c != 'subject_name']]
-            if index == "bus-results":
-                if not elk_df.empty:
-                    elk_df = elk_df[
-                        ['substation_name'] + [c for c in elk_df.columns if c != 'subject_name' and c != 'substation_name']]
-            num_cols = elk_df.select_dtypes(include='number').columns
-            elk_df[num_cols] = elk_df[num_cols].round(2)
-
-            result_list.append(elk_df)
+            result_list.append(shape_report_table(index, elk_df))
         full_results.append(result_list)
 
     full_results = [x for x in full_results if x != []]
@@ -267,7 +296,7 @@ def main() -> None:
         sys.exit(1)
     result_tuple = (full_results, index_list)
 
-    excel_data = opi_results_to_excel(results=result_tuple, time_horizon=time_horizon, year=opi_year, export_locally=False)
+    excel_data = opi_results_to_excel(results=result_tuple, time_horizon=time_horizon, year=opi_year)
     send_excel_to_minio(excel_data, time_horizon)
 
 
