@@ -3,7 +3,7 @@ name = "opi"
 version = "3.0.0"
 description = "Outage Planning Incompatibility (OPI) assessment for Baltic RCC Outage Planning Coordination"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MPL-2.0"
 requires-python = ">=3.11"
 dependencies = [
     "pypowsybl==1.16.1",
